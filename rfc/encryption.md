@@ -173,7 +173,7 @@ encryption:
     # ACTIVE KEK (used for all new encryption)
     uri: testing://-ynIaZzFbAjp9VPgu0Ohk9YeQSLS9ta0m9mtnOnGZqo=
     # OLD ONES (decrypt only)
-    decryptOnlyURIs:
+    decryptURIs:
       - testing://vRQL-YpK_U44lLNwgAsufmOI-2_lCbQV1LDSdFmcHZ8=
     # How long (max) a DEK stays valid for encryption
     duration: 1h
@@ -260,7 +260,7 @@ encryption:
     # The new active KEK - used for all new encryption.
     uri: gcpkms://projects/my-project/locations/global/keyRings/codec/cryptoKeys/v2
     # The old KEK - kept reachable so existing payloads can still be opened.
-    decryptOnlyURIs:
+    decryptURIs:
       - gcpkms://projects/my-project/locations/global/keyRings/codec/cryptoKeys/v1
 ```
 
@@ -294,8 +294,8 @@ destroyed, the payload is unrecoverable.
 1. **Audit existing data.** Confirm no live workflow history, visibility record, or archive references the KEK
    identifier you intend to remove. KEK identifiers are visible in payload metadata at `encryption/keyid`: for cloud KMS
    this is the full URI; for gRPC endpoints it's the configured `id`.
-2. **Keep the KEK as decrypt-only for a grace period.** Move it to `decryptOnlyURIs` / `decryptOnlyEndpoints` first and
-   watch error rates. Only then remove the entry.
+2. **Keep the KEK as decrypt-only for a grace period.** Move it to `decryptURIs` first and watch error rates. Only then
+   remove the entry.
 3. **Don't destroy the KMS key.** Removing the KEK from the proxy config doesn't destroy the underlying KMS key, which
    is your last line of defence.
 
@@ -452,13 +452,8 @@ encryption:
 
     # Cloud KMS URIs no longer used for new encryption but still reachable
     # to decrypt older payloads. Optional.
-    decryptOnlyURIs:
+    decryptURIs:
       - gcpkms://projects/my-project/locations/global/keyRings/codec/cryptoKeys/v1
-
-    # gRPC endpoints with the same semantics as `decryptOnlyURIs`. Optional.
-    # decryptOnlyEndpoints:
-    #   - server: kmsserver
-    #     id: kms-old
 
     # How long a DEK stays valid before rotation. Optional.
     duration: 1h
@@ -477,14 +472,15 @@ encryption:
 
 > [!IMPORTANT]
 >
-> `KeyPolicy.uri` and `KeyPolicy.endpoint` are mutually exclusive. Setting both fails validation. Setting neither (with
-> `decryptOnly*` empty) marks the policy as "not configured" and the proxy skips wiring it. This is allowed for an
-> `overrides` entry (that namespace just falls back to `default`), but the `default` policy itself **must** have an
-> active `uri` or `endpoint` whenever `enabled: true`; otherwise startup fails.
+> `KeyPolicy` currently has only `uri`, `decryptURIs`, `duration`, and `renewBefore`. The `endpoint` field and gRPC KEK
+> services are planned, not implemented. Once `endpoint` lands, it and `uri` will be mutually exclusive, and setting
+> both will fail validation. Setting no active key (with `decryptURIs` empty) marks the policy as "not configured" and
+> the proxy skips wiring it. This is allowed for an `overrides` entry (that namespace just falls back to `default`), but
+> the `default` policy itself **must** have an active `uri` whenever `enabled: true`; otherwise startup fails.
 >
-> **gRPC `KeyEndpoint.id` values must be globally unique** across active and decrypt-only endpoints, and must remain
-> stable across restarts. Renaming an id is equivalent to losing the key. Reusing an id across endpoints is rejected at
-> startup.
+> When gRPC endpoints land, **`KeyEndpoint.id` values must be globally unique** across active and decrypt-only
+> endpoints, and must remain stable across restarts. Renaming an id is equivalent to losing the key. Reusing an id
+> across endpoints is rejected at startup.
 
 ## Security commentary
 
