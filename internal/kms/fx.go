@@ -191,6 +191,13 @@ func createVault(
 		}))
 	}
 
+	for _, endpoint := range slices.Sorted(maps.Keys(c.Encryption.NexusEndpoints)) {
+		policy := c.Encryption.NexusEndpoints[endpoint]
+		opts = append(opts, crypto.WithKeyConfig(crypto.NexusEndpointKeyScope(endpoint), crypto.KeyConfig{
+			Duration: policy.Duration, RenewBefore: policy.RenewBefore,
+		}))
+	}
+
 	v, err := crypto.NewVault(r, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create crypto vault: %w", err)
@@ -228,6 +235,15 @@ func createKEKRegistry(
 			return nil, err
 		}
 
+		opts = append(opts, res...)
+	}
+
+	for _, endpoint := range slices.Sorted(maps.Keys(c.Encryption.NexusEndpoints)) {
+		policy := c.Encryption.NexusEndpoints[endpoint]
+		res, err := keyPolicyRegistryOpts(ctx, &policy, logger, crypto.NexusEndpointKeyScope(endpoint), false, kf)
+		if err != nil {
+			return nil, err
+		}
 		opts = append(opts, res...)
 	}
 

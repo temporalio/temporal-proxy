@@ -40,8 +40,13 @@ func (l legacyNexusFailures) intercept(
 	invoker grpc.UnaryInvoker,
 	opts ...grpc.CallOption,
 ) error {
-	for f := legacyNexusFailure(req); f != nil; f = f.GetCause() {
-		if err := l.prepare(ctx, f); err != nil {
+	failure := legacyNexusFailure(req)
+	if failure == nil {
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	failureCtx := withNexusPayloads(ctx, req.(propagatedNexusContext).GetPropagatedNexusSerializationContext().GetEndpoint())
+	for f := failure; f != nil; f = f.GetCause() {
+		if err := l.prepare(failureCtx, f); err != nil {
 			return err
 		}
 	}

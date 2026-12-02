@@ -33,7 +33,11 @@ type (
 // it supplies that context.
 func (c *cipher) Encrypt(data []byte) (*crypto.Message, error) {
 	start := time.Now()
-	msg, err := c.v.Seal(c.ctx, c.s.ns, data, crypto.WithLabel(c.s.label))
+	opts := []crypto.SealOption{crypto.WithLabel(c.s.label)}
+	if c.s.endpointKey != "" {
+		opts = append(opts, crypto.WithNexusEndpointKey(c.s.endpointKey))
+	}
+	msg, err := c.v.Seal(c.ctx, c.s.ns, data, opts...)
 	c.r.VaultOp(c.ctx, "encrypt", resultLabel(err), c.s.ns, time.Since(start).Seconds())
 
 	return msg, err

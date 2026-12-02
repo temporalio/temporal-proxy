@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,15 +19,16 @@ type (
 	// sliding schedule (see [KeyConfig]) and decrypted DEKs are cached to avoid
 	// repeated KMS calls on Open. A Vault is safe for concurrent use.
 	Vault struct {
-		mu            sync.RWMutex
-		keys          map[string]*slidingDEK
-		registry      *KEKRegistry
-		encryptor     singleflight.Group
-		cache         *lru.Cache[string, *DEK]
-		defaultConfig *KeyConfig
-		nowFn         func() time.Time
-		observer      Observer
-		binding       BindingMode
+		mu              sync.RWMutex
+		keys            map[dekScope]*slidingDEK
+		endpointConfigs map[string]KeyConfig
+		registry        *KEKRegistry
+		encryptor       singleflight.Group
+		cache           *lru.Cache[string, *DEK]
+		defaultConfig   *KeyConfig
+		nowFn           func() time.Time
+		observer        Observer
+		binding         BindingMode
 	}
 
 	// NamespacedVault is a [Vault] bound to a single namespace so callers can
@@ -77,8 +79,14 @@ type (
 	// OpenOption configures a single [Vault.Open].
 	OpenOption func(*openOptions)
 
+	dekScope struct {
+		namespace string
+		endpoint  string
+	}
+
 	sealOptions struct {
-		label string
+		label         string
+		nexusEndpoint string
 	}
 
 	openOptions struct {
@@ -174,12 +182,13 @@ func NewVault(r *KEKRegistry, opts ...VaultOption) (*Vault, error) {
 	}
 
 	vault := &Vault{
-		registry:      r,
-		keys:          make(map[string]*slidingDEK),
-		defaultConfig: vopts.defaultConfig,
-		nowFn:         vopts.nowFn,
-		observer:      vopts.observer,
-		binding:       vopts.binding,
+		registry:        r,
+		keys:            make(map[dekScope]*slidingDEK),
+		endpointConfigs: make(map[string]KeyConfig),
+		defaultConfig:   vopts.defaultConfig,
+		nowFn:           vopts.nowFn,
+		observer:        vopts.observer,
+		binding:         vopts.binding,
 	}
 
 	if vopts.cacheSize > 0 {
@@ -192,19 +201,25 @@ func NewVault(r *KEKRegistry, opts ...VaultOption) (*Vault, error) {
 	}
 
 	for k, v := range vopts.config {
+		if endpoint, ok := strings.CutPrefix(k, nexusEndpointKeyPrefix); ok {
+			vault.endpointConfigs[endpoint] = v
+			continue
+		}
+
+		slot := dekScope{namespace: k}
 		key, err := NewDEK()
 		if err != nil {
 			return nil, err
 		}
 
-		vault.keys[k] = &slidingDEK{
+		vault.keys[slot] = &slidingDEK{
 			key:    key,
 			dur:    v.Duration,
 			before: v.RenewBefore,
 		}
 
 		// NB: No need for locks while initializing.
-		vault.keys[k].rotate(key, vault.nowFn)
+		vault.keys[slot].rotate(key, vault.nowFn)
 	}
 
 	return vault, nil
@@ -301,6 +316,18 @@ func WithLabel(label string) SealOption {
 	return func(o *sealOptions) { o.label = label }
 }
 
+const nexusEndpointKeyPrefix = "\x00nexus:"
+
+// NexusEndpointKeyScope returns the reserved key scope used to register an endpoint policy.
+func NexusEndpointKeyScope(endpoint string) string {
+	return nexusEndpointKeyPrefix + endpoint
+}
+
+// WithNexusEndpointKey selects a registered Nexus endpoint key while keeping the namespace binding.
+func WithNexusEndpointKey(endpoint string) SealOption {
+	return func(o *sealOptions) { o.nexusEndpoint = endpoint }
+}
+
 // ExpectNamespace sets the namespace a bound message must be bound to. Under
 // [BindingStrict] a bound message bound to any other namespace fails with
 // [ErrNamespaceMismatch]; other modes only open it. Without this option Open
@@ -327,7 +354,7 @@ func (v *Vault) Seal(ctx context.Context, ns string, data []byte, opts ...SealOp
 	}
 
 	start := time.Now()
-	msg, step, err := v.seal(ctx, ns, so.label, data)
+	msg, step, err := v.seal(ctx, ns, so, data)
 
 	v.observer.Observe(EnvelopeEvent{
 		Op:              OpEncrypt,
@@ -380,7 +407,7 @@ func (v *Vault) Open(ctx context.Context, msg *Message, opts ...OpenOption) ([]b
 func (v *Vault) Refresh() error {
 	// Find expired keys without acquiring a write lock.
 	v.mu.RLock()
-	expKeys := make([]string, 0, len(v.keys))
+	expKeys := make([]dekScope, 0, len(v.keys))
 	for ns, dek := range v.keys {
 		if dek.isExpired(v.nowFn) {
 			expKeys = append(expKeys, ns)
@@ -389,11 +416,11 @@ func (v *Vault) Refresh() error {
 	v.mu.RUnlock()
 
 	// Generate DEKs without the lock as well.
-	updates := make(map[string]*DEK, len(expKeys))
+	updates := make(map[dekScope]*DEK, len(expKeys))
 	for _, k := range expKeys {
 		dek, err := NewDEK()
 		if err != nil {
-			return fmt.Errorf("failed to create DEK for %s: %w", k, err)
+			return fmt.Errorf("failed to create DEK for %s: %w", k.namespace, err)
 		}
 
 		updates[k] = dek
@@ -417,7 +444,7 @@ func (v *Vault) Refresh() error {
 			// discard that fresh DEK and force an extra KEK wrap on the next Seal.
 			if v.keys[k].isExpired(v.nowFn) {
 				v.keys[k].rotate(d, v.nowFn)
-				rotated = append(rotated, k)
+				rotated = append(rotated, k.namespace)
 			}
 		}
 
@@ -442,8 +469,23 @@ func (v *Vault) ForNamespace(ns string) *NamespacedVault {
 // seal is Seal's body. The middle return value describes what the AES-256-GCM
 // step cost and whether it failed, or is the zero value if it was never
 // reached.
-func (v *Vault) seal(ctx context.Context, ns, label string, data []byte) (*Message, cryptoStep, error) {
-	sd, err := v.getOrRefreshKey(ns)
+func (v *Vault) seal(ctx context.Context, ns string, opts sealOptions, data []byte) (*Message, cryptoStep, error) {
+	if strings.HasPrefix(ns, nexusEndpointKeyPrefix) {
+		return nil, cryptoStep{}, errors.New("invalid namespace for sealing")
+	}
+
+	slot := dekScope{namespace: ns, endpoint: opts.nexusEndpoint}
+	keyScope := ns
+	keyConfig := v.defaultConfig
+	if slot.endpoint != "" {
+		configured, ok := v.endpointConfigs[slot.endpoint]
+		keyScope = NexusEndpointKeyScope(slot.endpoint)
+		if _, keyOK := v.registry.keks[keyScope]; !ok || !keyOK {
+			return nil, cryptoStep{}, fmt.Errorf("no encryption key configured for Nexus endpoint %q", slot.endpoint)
+		}
+		keyConfig = &configured
+	}
+	sd, err := v.getOrRefreshKey(slot, keyConfig)
 	if err != nil {
 		return nil, cryptoStep{}, err
 	}
@@ -459,8 +501,8 @@ func (v *Vault) seal(ctx context.Context, ns, label string, data []byte) (*Messa
 	out := &Message{Bound: bound}
 	var aad []byte
 	if bound {
-		out.Namespace = label
-		aad = namespaceAAD(label)
+		out.Namespace = opts.label
+		aad = namespaceAAD(opts.label)
 	}
 
 	cryptoStart := time.Now()
@@ -479,14 +521,14 @@ func (v *Vault) seal(ctx context.Context, ns, label string, data []byte) (*Messa
 	// First Seal after a rotation: coalesce concurrent callers for the same namespace
 	// into a single KMS call so bursts don't trigger rate limiting in the Cloud provider.
 	//
-	// Key on both the namespace and the DEK pointer. If the KMS call is slow and
+	// Key on the DEK pointer, which is unique to its namespace and endpoint slot. If the KMS call is slow and
 	// Refresh rotates the DEK while it is in-flight, a goroutine that snapshotted
 	// the new DEK must not join the old call as it would receive material for DEK1
 	// while its ciphertext was encrypted with DEK2, causing Open to fail. Callers
 	// holding the same DEK pointer still coalesce as intended.
-	sfKey := fmt.Sprintf("%s:%p", ns, dek)
+	sfKey := fmt.Sprintf("%p", dek)
 	res, err, _ := v.encryptor.Do(sfKey, func() (any, error) {
-		return v.registry.Encrypt(ctx, ns, dek)
+		return v.registry.encryptForScope(ctx, keyScope, ns, dek)
 	})
 	if err != nil {
 		return nil, step, err
@@ -580,8 +622,8 @@ func (v *Vault) open(ctx context.Context, msg *Message, oo openOptions) ([]byte,
 // demand, and reports any rotation to the Observer. The report happens here
 // rather than inside lookupKey so that it lands after lookupKey's deferred
 // unlock: an Observer must never run while v.mu is held.
-func (v *Vault) getOrRefreshKey(ns string) (*slidingDEK, error) {
-	sd, rotated, err := v.lookupKey(ns)
+func (v *Vault) getOrRefreshKey(slot dekScope, cfg *KeyConfig) (*slidingDEK, error) {
+	sd, rotated, err := v.lookupKey(slot, cfg)
 	if rotated != nil {
 		v.observer.Observe(*rotated)
 	}
@@ -591,18 +633,19 @@ func (v *Vault) getOrRefreshKey(ns string) (*slidingDEK, error) {
 
 // lookupKey is getOrRefreshKey's body. The middle return value describes a
 // rotation it performed, or nil if the key it returns was already current. Any
-// event it produces, including one bubbled up from createDefaultKey, is reported
+// event it produces, including one bubbled up from createKey, is reported
 // by its caller.
-func (v *Vault) lookupKey(ns string) (*slidingDEK, *RotationEvent, error) {
+func (v *Vault) lookupKey(slot dekScope, cfg *KeyConfig) (*slidingDEK, *RotationEvent, error) {
+	ns := slot.namespace
 	v.mu.RLock()
-	key := v.keys[ns]
+	key := v.keys[slot]
 	if key == nil {
 		v.mu.RUnlock()
-		if v.defaultConfig == nil {
+		if cfg == nil {
 			return nil, nil, fmt.Errorf("key not found, ns: %s", ns)
 		}
 
-		return v.createDefaultKey(ns)
+		return v.createKey(slot, *cfg)
 	}
 
 	if !key.isExpired(v.nowFn) {
@@ -631,13 +674,14 @@ func (v *Vault) lookupKey(ns string) (*slidingDEK, *RotationEvent, error) {
 	return key, &RotationEvent{Namespace: ns, Reason: RotationOnDemand}, nil
 }
 
-func (v *Vault) createDefaultKey(ns string) (*slidingDEK, *RotationEvent, error) {
+func (v *Vault) createKey(slot dekScope, cfg KeyConfig) (*slidingDEK, *RotationEvent, error) {
+	ns := slot.namespace
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
 	// Re-check: another goroutine may have created this slot while we waited for
 	// the lock. It reports nothing, so a namespace is only ever announced once.
-	if key := v.keys[ns]; key != nil {
+	if key := v.keys[slot]; key != nil {
 		return key, nil, nil
 	}
 
@@ -647,12 +691,12 @@ func (v *Vault) createDefaultKey(ns string) (*slidingDEK, *RotationEvent, error)
 	}
 
 	sd := &slidingDEK{
-		dur:    v.defaultConfig.Duration,
-		before: v.defaultConfig.RenewBefore,
+		dur:    cfg.Duration,
+		before: cfg.RenewBefore,
 	}
 
 	sd.rotate(dek, v.nowFn)
-	v.keys[ns] = sd
+	v.keys[slot] = sd
 
 	return sd, &RotationEvent{Namespace: ns, Reason: RotationInitial}, nil
 }

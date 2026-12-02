@@ -398,6 +398,10 @@ func TestCrossingCoversEveryNexusField(t *testing.T) {
 	t.Parallel()
 
 	crosses := map[protoreflect.FullName]bool{
+		"temporal.api.common.v1.Callback.NexusHandler.source_context":                                  false,
+		"temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest.completion_callbacks":     false,
+		"temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse.completion_callbacks": false,
+
 		"temporal.api.command.v1.ScheduleNexusOperationCommandAttributes.input":                 false,
 		"temporal.api.history.v1.NexusOperationCanceledEventAttributes.failure":                 true,
 		"temporal.api.history.v1.NexusOperationCancelRequestFailedEventAttributes.failure":      true,

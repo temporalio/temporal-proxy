@@ -58,6 +58,7 @@ func newCodecs(p codecParams) (*proxy.Codecs, error) {
 
 	opts := proxy.CodecOptions{
 		Encrypt:             enc.Enabled,
+		NexusEndpointKeys:   enc.NexusEndpoints,
 		EncodeFailures:      enc.Failures,
 		SkipEncodings:       enc.SkipEncodings,
 		Compression:         &p.Config.Compression,
