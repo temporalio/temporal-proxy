@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"time"
 
 	"github.com/goccy/go-yaml"
 
@@ -45,10 +46,8 @@ func Load(r io.Reader) (*Config, error) {
 		return nil, err
 	}
 
-	expanded := os.Expand(string(data), os.Getenv)
-
-	var cfg Config
-	if err := yaml.UnmarshalWithOptions([]byte(expanded), &cfg, yaml.CustomUnmarshaler(unmarshalURL)); err != nil {
+	cfg, err := decode(data)
+	if err != nil {
 		return nil, err
 	}
 
@@ -56,7 +55,7 @@ func Load(r io.Reader) (*Config, error) {
 		return nil, err
 	}
 
-	return &cfg, nil
+	return cfg, nil
 }
 
 // LoadFile reads, parses, and prepares the YAML config file at path.
@@ -207,6 +206,31 @@ func (c *Config) applyDefaults() {
 	c.Metrics.Namespace = cmp.Or(c.Metrics.Namespace, "tmprl_proxy")
 }
 
+// decode expands ${VAR} references in data and decodes the result into a
+// Config, rejecting keys the Config does not declare other than those prefixed
+// x-, which hold YAML anchors. It does not prepare the result.
+func decode(data []byte) (*Config, error) {
+	expanded := os.Expand(string(data), os.Getenv)
+
+	opts := []yaml.DecodeOption{
+		yaml.CustomUnmarshaler(unmarshalURL),
+		yaml.CustomUnmarshaler(unmarshalDuration),
+		yaml.DisallowUnknownField(),
+		yaml.AllowFieldPrefixes("x-"),
+	}
+
+	// The source is decoded after ${VAR} expansion, so goccy's default error,
+	// which quotes the lines around the failure, could print a secret. Keep the
+	// line and column, drop the quoted source. The goccy error is not wrapped,
+	// since its own Error() quotes the source.
+	var cfg Config
+	if err := yaml.UnmarshalWithOptions([]byte(expanded), &cfg, opts...); err != nil {
+		return nil, errors.New(yaml.FormatError(err, false, false))
+	}
+
+	return &cfg, nil
+}
+
 // unmarshalURL decodes a YAML scalar into a url.URL by parsing its string form.
 // It is registered as a goccy CustomUnmarshaler so config fields typed url.URL
 // (and []url.URL) can be written as plain YAML strings. goccy passes the raw
@@ -218,11 +242,40 @@ func unmarshalURL(u *url.URL, b []byte) error {
 		return err
 	}
 
+	// url.Parse errors quote the URL, or a slice of it, which may carry an
+	// expanded credential, so none of their text is reported.
 	parsed, err := url.Parse(s)
 	if err != nil {
-		return fmt.Errorf("invalid url %q: %w", s, err)
+		return errors.New("invalid url")
 	}
 
 	*u = *parsed
+	return nil
+}
+
+// unmarshalDuration replaces goccy's time.Duration decoding, whose errors quote
+// the value, which may be an expanded ${VAR}. A null stays zero, as before.
+func unmarshalDuration(d *time.Duration, b []byte) error {
+	var v any
+	if err := yaml.Unmarshal(b, &v); err != nil {
+		return err
+	}
+
+	if v == nil {
+		*d = 0
+		return nil
+	}
+
+	s, ok := v.(string)
+	if !ok {
+		return errors.New("invalid duration: expected a string like 30s")
+	}
+
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return errors.New("invalid duration: expected a value like 30s or 1h30m")
+	}
+
+	*d = parsed
 	return nil
 }

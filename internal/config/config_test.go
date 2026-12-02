@@ -121,6 +121,137 @@ encryption:
 	require.Equal(t, 10*time.Minute, def.RenewBefore)
 }
 
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		yaml string
+		key  string
+	}{
+		{
+			name: "top level",
+			yaml: "hostPort: :8080\nhostPrt: :8081\n" + upstreamYAML,
+			key:  "hostPrt",
+		},
+		{
+			name: "inline field in a list item",
+			yaml: "hostPort: :8080\n" + upstreamYAML + "    hostPrt: 127.0.0.1:7234\n",
+			key:  "hostPrt",
+		},
+		{
+			name: "misnamed decrypt-only keys",
+			yaml: "hostPort: :8080\n" + upstreamYAML + `encryption:
+  enabled: true
+  namespaceBinding: off
+  default:
+    uri: testing://a
+    duration: 1h
+    renewBefore: 10m
+    decryptOnlyURIs:
+      - testing://b
+`,
+			key: "decryptOnlyURIs",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := config.Load(strings.NewReader(tc.yaml))
+			require.ErrorContains(t, err, `unknown field "`+tc.key+`"`)
+		})
+	}
+}
+
+func TestLoadAllowsXPrefixedKeys(t *testing.T) {
+	t.Parallel()
+
+	const doc = `hostPort: :8080
+x-upstream: &upstream
+  hostPort: a.tmprl.cloud:7233
+upstreams:
+  - name: cloud
+    <<: *upstream
+`
+
+	cfg, err := config.Load(strings.NewReader(doc))
+	require.NoError(t, err)
+	require.Equal(t, "a.tmprl.cloud:7233", cfg.Upstreams[0].Listen.HostPort)
+}
+
+// TestLoadErrorsOmitExpandedSecrets is not parallel because it uses t.Setenv.
+// Decoding runs after ${VAR} expansion, so an error that quotes the source
+// lines around the failure would print the expanded secret. The secret holds a
+// slash because url.Parse reads the text before one as a port and quotes it, so
+// each fragment is checked rather than the whole value.
+func TestLoadErrorsOmitExpandedSecrets(t *testing.T) {
+	const secret = "s3cr3t/api-key"
+
+	t.Setenv("CONFIG_TEST_API_KEY", secret)
+
+	upstream := func(extra string) string {
+		return "hostPort: :8080\nupstreams:\n  - name: cloud\n    hostPort: a.tmprl.cloud:7233\n" +
+			"    credentials:\n      static:\n        apiKey: ${CONFIG_TEST_API_KEY}\n" + extra
+	}
+
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "unknown field",
+			yaml:    upstream("    insecur: true\n"),
+			wantErr: `unknown field "insecur"`,
+		},
+		{
+			name:    "type mismatch",
+			yaml:    upstream("    insecure: [true]\n"),
+			wantErr: "cannot unmarshal",
+		},
+		{
+			name:    "syntax error",
+			yaml:    upstream("    insecure: true: false\n"),
+			wantErr: "[8:",
+		},
+		{
+			name: "invalid url",
+			yaml: upstream("") + "encryption:\n  default:\n" +
+				"    uri: \"vault://user:${CONFIG_TEST_API_KEY}@%zz\"\n",
+			wantErr: "invalid url",
+		},
+		{
+			name: "invalid url with a valid host",
+			yaml: upstream("") + "encryption:\n  default:\n" +
+				"    uri: \"vault://user:${CONFIG_TEST_API_KEY}@host\"\n",
+			wantErr: "invalid url",
+		},
+		{
+			name:    "invalid duration",
+			yaml:    upstream("") + "health:\n  interval: ${CONFIG_TEST_API_KEY}\n",
+			wantErr: "invalid duration",
+		},
+		{
+			name:    "invalid byte size",
+			yaml:    upstream("") + "compression:\n  maxDecodedInFlight: 1${CONFIG_TEST_API_KEY}\n",
+			wantErr: "invalid byte size",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(strings.NewReader(tc.yaml))
+			require.ErrorContains(t, err, tc.wantErr)
+
+			for frag := range strings.SplitSeq(secret, "/") {
+				require.NotContains(t, err.Error(), frag)
+			}
+		})
+	}
+}
+
 func TestLoad_InvalidEncryptionURL(t *testing.T) {
 	t.Parallel()
 
