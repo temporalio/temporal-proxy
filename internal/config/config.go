@@ -45,10 +45,8 @@ func Load(r io.Reader) (*Config, error) {
 		return nil, err
 	}
 
-	expanded := os.Expand(string(data), os.Getenv)
-
-	var cfg Config
-	if err := yaml.UnmarshalWithOptions([]byte(expanded), &cfg, yaml.CustomUnmarshaler(unmarshalURL)); err != nil {
+	cfg, err := decode(data)
+	if err != nil {
 		return nil, err
 	}
 
@@ -56,7 +54,7 @@ func Load(r io.Reader) (*Config, error) {
 		return nil, err
 	}
 
-	return &cfg, nil
+	return cfg, nil
 }
 
 // LoadFile reads, parses, and prepares the YAML config file at path.
@@ -207,6 +205,28 @@ func (c *Config) applyDefaults() {
 	c.Metrics.Namespace = cmp.Or(c.Metrics.Namespace, "tmprl_proxy")
 }
 
+// decode expands ${VAR} references in data and decodes the result into a
+// Config, rejecting keys the Config does not declare. It does not prepare the
+// result.
+func decode(data []byte) (*Config, error) {
+	expanded := os.Expand(string(data), os.Getenv)
+
+	opts := []yaml.DecodeOption{
+		yaml.CustomUnmarshaler(unmarshalURL),
+		yaml.DisallowUnknownField(),
+	}
+
+	// The source is decoded after ${VAR} expansion, so goccy's default error,
+	// which quotes the lines around the failure, could print a secret. Keep the
+	// line and column, drop the quoted source.
+	var cfg Config
+	if err := yaml.UnmarshalWithOptions([]byte(expanded), &cfg, opts...); err != nil {
+		return nil, errors.New(yaml.FormatError(err, false, false))
+	}
+
+	return &cfg, nil
+}
+
 // unmarshalURL decodes a YAML scalar into a url.URL by parsing its string form.
 // It is registered as a goccy CustomUnmarshaler so config fields typed url.URL
 // (and []url.URL) can be written as plain YAML strings. goccy passes the raw
@@ -218,9 +238,15 @@ func unmarshalURL(u *url.URL, b []byte) error {
 		return err
 	}
 
+	// A url.Error quotes the whole URL, which may carry an expanded credential,
+	// so only its reason is reported.
 	parsed, err := url.Parse(s)
 	if err != nil {
-		return fmt.Errorf("invalid url %q: %w", s, err)
+		if uerr, ok := errors.AsType[*url.Error](err); ok {
+			err = uerr.Err
+		}
+
+		return fmt.Errorf("invalid url: %w", err)
 	}
 
 	*u = *parsed
