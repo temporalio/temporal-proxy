@@ -13,7 +13,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/nexus-rpc/sdk-go v0.8.0
 	go.temporal.io/proxy v0.4.0
-	go.temporal.io/sdk v1.51.0
+	go.temporal.io/sdk v1.52.0
 	google.golang.org/grpc v1.85.0
 )
 
