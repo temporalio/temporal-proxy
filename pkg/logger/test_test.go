@@ -82,6 +82,19 @@ func TestTestLoggerTagsOf(t *testing.T) {
 	require.Nil(t, l.TagsOf(logger.LevelInfo, "missing"))
 }
 
+func TestTestLoggerCount(t *testing.T) {
+	t.Parallel()
+
+	l := logger.NewTestLogger()
+	l.Error("boom")
+	l.Error("boom", tag.String("k", "v"))
+	l.Warn("boom")
+
+	require.Equal(t, 2, l.Count(logger.LevelError, "boom"))
+	require.Equal(t, 1, l.Count(logger.LevelWarn, "boom"))
+	require.Zero(t, l.Count(logger.LevelInfo, "boom"))
+}
+
 func TestTestLoggerFatal(t *testing.T) {
 	t.Parallel()
 

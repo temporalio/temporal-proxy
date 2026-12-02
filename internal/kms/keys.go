@@ -5,19 +5,29 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"go.temporal.io/proxy/internal/api"
 	"go.temporal.io/proxy/pkg/crypto"
+	"go.temporal.io/proxy/pkg/logger"
+	"go.temporal.io/proxy/pkg/logger/tag"
 )
 
-// ExtensionScheme addresses a key served by a configured extension server, as
-// "extension://<server>/<key>". The server names an entry in the config's
-// extensionServers list; the key is a proxy-side identifier that distinguishes
-// several keys hosted by one server. It is never sent to the server, which
-// selects keys by namespace when wrapping and reads the key back out of the
-// self-describing ciphertext when unwrapping.
-const ExtensionScheme = "extension"
+const (
+	// ExtensionScheme addresses a key served by a configured extension server, as
+	// "extension://<server>/<key>". The server names an entry in the config's
+	// extensionServers list; the key is a proxy-side identifier that distinguishes
+	// several keys hosted by one server. It is never sent to the server, which
+	// selects keys by namespace when wrapping and reads the key back out of the
+	// self-describing ciphertext when unwrapping.
+	ExtensionScheme = "extension"
+
+	// failureLogInterval is how often a key logs failures of one operation. A
+	// broken key fails every payload that touches it, so the rest are counted and
+	// reported with the next failure logged.
+	failureLogInterval = time.Minute
+)
 
 // providerMap renames the KMS URI schemes whose provider label differs from the
 // scheme itself. A scheme that is absent is used as its own label, so a backend
@@ -36,18 +46,33 @@ type (
 	// operator-run extension server rather than a cloud KMS, and metering, so
 	// every wrap and unwrap a key performs is recorded against its provider.
 	KeyFactory struct {
-		kf *crypto.KeyFactory
-		r  kekRecorder
+		kf  *crypto.KeyFactory
+		r   kekRecorder
+		log logger.Logger
 	}
 
 	// meteredKEK decorates a crypto.KEK, recording each wrap (Encrypt) and unwrap
-	// (Decrypt) as a KEK operation. It embeds the wrapped KEK so ID and Close pass
-	// through unchanged, and returns the wrapped call's result and error verbatim so
-	// metering never alters behavior.
+	// (Decrypt) as a KEK operation and logging its failures at Error, since each
+	// one fails the request it served. It embeds the wrapped KEK so ID and Close
+	// pass through unchanged, and returns the wrapped call's result and error
+	// verbatim so metering never alters behavior.
 	meteredKEK struct {
 		crypto.KEK
 		provider string
+		uri      string
 		recorder kekRecorder
+		log      logger.Logger
+
+		wrapFailures   failureLimiter
+		unwrapFailures failureLimiter
+	}
+
+	// failureLimiter decides which failures of one operation get logged: the first,
+	// then the first after each failureLogInterval, counting those it drops.
+	failureLimiter struct {
+		mu         sync.Mutex
+		last       time.Time
+		suppressed int
 	}
 
 	// kekRecorder records KEK wrap/unwrap operations. *Reporter satisfies it; the
@@ -59,17 +84,18 @@ type (
 
 // NewKeyFactory returns a KeyFactory serving the schemes crypto handles by
 // default plus [ExtensionScheme], which resolves against conns. Keys it opens
-// record their operations to r.
+// record their operations to r and log their failures to log.
 //
 // conns is captured, not copied, and is looked up when a key is opened rather
 // than here, so an extension URI naming a server absent from conns fails at that
 // point and not at construction.
-func NewKeyFactory(conns api.Connections, r kekRecorder) *KeyFactory {
+func NewKeyFactory(conns api.Connections, r kekRecorder, log logger.Logger) *KeyFactory {
 	return &KeyFactory{
 		kf: crypto.NewKeyFactory(
 			crypto.WithKeyFactoryFuncForScheme(ExtensionScheme, newExtensionKeyFunc(conns)),
 		),
-		r: r,
+		r:   r,
+		log: log,
 	}
 }
 
@@ -102,7 +128,9 @@ func (f *KeyFactory) Create(ctx context.Context, uri string) (crypto.KEK, error)
 	return &meteredKEK{
 		KEK:      k,
 		provider: ProviderForScheme(scheme),
+		uri:      safeKeyString(uri),
 		recorder: f.r,
+		log:      f.log,
 	}, nil
 }
 
@@ -110,6 +138,9 @@ func (m *meteredKEK) Encrypt(ctx context.Context, ns string, b []byte) ([]byte, 
 	start := time.Now()
 	ct, err := m.KEK.Encrypt(ctx, ns, b)
 	m.recorder.KEKOp(m.provider, "wrap", resultLabel(err), time.Since(start).Seconds())
+	if err != nil {
+		m.logFailure(&m.wrapFailures, "wrap", err, tag.String("namespace", ns))
+	}
 
 	return ct, err
 }
@@ -118,8 +149,50 @@ func (m *meteredKEK) Decrypt(ctx context.Context, b []byte) ([]byte, error) {
 	start := time.Now()
 	pt, err := m.KEK.Decrypt(ctx, b)
 	m.recorder.KEKOp(m.provider, "unwrap", resultLabel(err), time.Since(start).Seconds())
+	if err != nil {
+		m.logFailure(&m.unwrapFailures, "unwrap", err)
+	}
 
 	return pt, err
+}
+
+// logFailure logs err at Error unless l drops it. The key and operation say
+// where it failed and err says why; for a cloud KMS that includes the
+// provider's own code and message, such as a missing role assignment.
+func (m *meteredKEK) logFailure(l *failureLimiter, op string, err error, extra ...tag.Tag) {
+	ok, suppressed := l.allow(time.Now())
+	if !ok {
+		return
+	}
+
+	tags := append([]tag.Tag{
+		tag.String("provider", m.provider),
+		tag.String("uri", m.uri),
+		tag.String("operation", op),
+	}, extra...)
+
+	if suppressed > 0 {
+		tags = append(tags, tag.Tag{Key: "suppressed", Value: suppressed})
+	}
+
+	m.log.Error("KMS key operation failed", append(tags, tag.Error(err))...)
+}
+
+// allow reports whether a failure at now should be logged and, if so, how many
+// were dropped since the last one logged.
+func (l *failureLimiter) allow(now time.Time) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !l.last.IsZero() && now.Sub(l.last) < failureLogInterval {
+		l.suppressed++
+		return false, 0
+	}
+
+	n := l.suppressed
+	l.last, l.suppressed = now, 0
+
+	return true, n
 }
 
 // newExtensionKeyFunc returns the opener for [ExtensionScheme] URIs, resolving
