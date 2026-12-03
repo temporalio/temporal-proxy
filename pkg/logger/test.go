@@ -101,6 +101,22 @@ func (t *TestLogger) TagsOf(l Level, msg string) map[string]any {
 	return nil
 }
 
+// Count returns the number of entries logged at level l with message msg,
+// regardless of their tags.
+func (t *TestLogger) Count(l Level, msg string) int {
+	t.store.mu.Lock()
+	defer t.store.mu.Unlock()
+
+	n := 0
+	for _, entry := range t.store.entries {
+		if entry.level == l && entry.msg == msg {
+			n++
+		}
+	}
+
+	return n
+}
+
 // Debug implements [Logger] by recording the entry at [LevelDebug].
 func (t *TestLogger) Debug(msg string, tags ...tag.Tag) { t.record(LevelDebug, msg, tags) }
 

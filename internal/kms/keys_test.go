@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net/url"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -41,7 +43,7 @@ type (
 func TestNewKeyFactory_ServesDefaultAndExtensionSchemes(t *testing.T) {
 	t.Parallel()
 
-	f := kms.NewKeyFactory(extensionConns("audit"), &fakeRecorder{})
+	f := kms.NewKeyFactory(extensionConns("audit"), &fakeRecorder{}, logger.NewNoopLogger())
 
 	// The extension scheme is the one this factory adds; the testing scheme proves
 	// registering it did not displace what crypto already handled.
@@ -59,7 +61,7 @@ func TestKeyFactory_Create_MetersWrapAndUnwrap(t *testing.T) {
 	t.Parallel()
 
 	r := &fakeRecorder{}
-	k := mustCreate(t, kms.NewKeyFactory(nil, r), "testing://")
+	k := mustCreate(t, kms.NewKeyFactory(nil, r, logger.NewNoopLogger()), "testing://")
 
 	ct, err := k.Encrypt(t.Context(), "ns1", []byte("dek"))
 	require.NoError(t, err)
@@ -77,6 +79,81 @@ func TestKeyFactory_Create_MetersWrapAndUnwrap(t *testing.T) {
 		{"testing", "unwrap", "success"},
 		{"testing", "unwrap", "error"},
 	}, r.ops)
+}
+
+func TestKeyFactory_Create_LogsFailedUnwrap(t *testing.T) {
+	t.Parallel()
+
+	log := logger.NewTestLogger()
+	k := mustCreate(t, kms.NewKeyFactory(nil, &fakeRecorder{}, log), "testing://")
+
+	_, err := k.Decrypt(t.Context(), []byte("not-ciphertext"))
+	require.Error(t, err)
+
+	tags := log.TagsOf(logger.LevelError, "KMS key operation failed")
+	require.Equal(t, map[string]any{
+		"provider":  "testing",
+		"uri":       "testing://<redacted>",
+		"operation": "unwrap",
+		"error":     err.Error(),
+	}, tags)
+}
+
+func TestKeyFactory_Create_LogsFailedWrap(t *testing.T) {
+	t.Parallel()
+
+	// The stub connection fails every call, so the wrap reaches the extension
+	// server and fails there.
+	log := logger.NewTestLogger()
+	k := mustCreate(t, kms.NewKeyFactory(extensionConns("audit"), &fakeRecorder{}, log), "extension://audit/payments")
+
+	_, err := k.Encrypt(t.Context(), "ns1", []byte("dek"))
+	require.Error(t, err)
+
+	tags := log.TagsOf(logger.LevelError, "KMS key operation failed")
+	require.Equal(t, map[string]any{
+		"provider":  "extension",
+		"uri":       "extension://audit/payments",
+		"operation": "wrap",
+		"namespace": "ns1",
+		"error":     err.Error(),
+	}, tags)
+}
+
+func TestKeyFactory_Create_RateLimitsFailureLogs(t *testing.T) {
+	t.Parallel()
+
+	// A broken key fails every payload that touches it, so only the first failure
+	// in each interval is logged and the next one logged reports how many were
+	// dropped in between. The bubble's fake clock moves only on Sleep.
+	synctest.Test(t, func(t *testing.T) {
+		log := logger.NewTestLogger()
+		k := mustCreate(t, kms.NewKeyFactory(nil, &fakeRecorder{}, log), "testing://")
+
+		var err error
+		for range 3 {
+			_, err = k.Decrypt(t.Context(), []byte("not-ciphertext"))
+			require.Error(t, err)
+		}
+
+		require.Equal(t, 1, log.Count(logger.LevelError, "KMS key operation failed"))
+
+		time.Sleep(time.Minute)
+
+		_, err = k.Decrypt(t.Context(), []byte("not-ciphertext"))
+		require.Error(t, err)
+
+		require.Equal(t, 2, log.Count(logger.LevelError, "KMS key operation failed"))
+		require.True(t, log.ContainsEntry(
+			logger.LevelError,
+			"KMS key operation failed",
+			tag.String("provider", "testing"),
+			tag.String("uri", "testing://<redacted>"),
+			tag.String("operation", "unwrap"),
+			tag.Tag{Key: "suppressed", Value: 2},
+			tag.Error(err),
+		))
+	})
 }
 
 func TestKeyFactory_Create_ProviderLabel(t *testing.T) {
@@ -107,7 +184,7 @@ func TestKeyFactory_Create_ProviderLabel(t *testing.T) {
 			t.Parallel()
 
 			r := &fakeRecorder{}
-			k := mustCreate(t, kms.NewKeyFactory(extensionConns("audit"), r), tt.uri)
+			k := mustCreate(t, kms.NewKeyFactory(extensionConns("audit"), r, logger.NewNoopLogger()), tt.uri)
 
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
@@ -125,7 +202,7 @@ func TestKeyFactory_Create_PassesThroughIDAndClose(t *testing.T) {
 
 	// ID and Close belong to the key crypto opened, so metering must not shadow
 	// them: the registry keys decryption off the ID, and Close releases the key.
-	k := mustCreate(t, kms.NewKeyFactory(nil, &fakeRecorder{}), "testing://")
+	k := mustCreate(t, kms.NewKeyFactory(nil, &fakeRecorder{}, logger.NewNoopLogger()), "testing://")
 
 	require.Equal(t, "base64key://", k.ID())
 	require.NoError(t, k.Close())
@@ -134,7 +211,7 @@ func TestKeyFactory_Create_PassesThroughIDAndClose(t *testing.T) {
 func TestKeyFactory_Create_ErrorNamesTheKey(t *testing.T) {
 	t.Parallel()
 
-	f := kms.NewKeyFactory(nil, &fakeRecorder{})
+	f := kms.NewKeyFactory(nil, &fakeRecorder{}, logger.NewNoopLogger())
 
 	// An unopenable key has to say which URI failed, and a testing key's material
 	// must not travel with it.
@@ -146,7 +223,7 @@ func TestKeyFactory_Create_ErrorNamesTheKey(t *testing.T) {
 func TestKeyFactory_Create_ExtensionURIs(t *testing.T) {
 	t.Parallel()
 
-	f := kms.NewKeyFactory(extensionConns("audit", "hsm"), &fakeRecorder{})
+	f := kms.NewKeyFactory(extensionConns("audit", "hsm"), &fakeRecorder{}, logger.NewNoopLogger())
 
 	tests := []struct {
 		name    string
@@ -212,7 +289,7 @@ func TestKeyFactory_Create_ExtensionKeysShareAServer(t *testing.T) {
 	// Several keys may live on one extension server. They must be distinct KEKs
 	// (the registry keys decryption off the ID, and DEKs record it) even though
 	// they resolve to the same connection.
-	f := kms.NewKeyFactory(extensionConns("audit"), &fakeRecorder{})
+	f := kms.NewKeyFactory(extensionConns("audit"), &fakeRecorder{}, logger.NewNoopLogger())
 
 	payments := mustCreate(t, f, "extension://audit/payments")
 	billing := mustCreate(t, f, "extension://audit/billing")
@@ -225,7 +302,7 @@ func TestKeyFactory_Create_ExtensionWithoutConnections(t *testing.T) {
 
 	// Connections are resolved when a key is opened, not when the factory is
 	// built, so an empty pool fails here rather than at construction.
-	f := kms.NewKeyFactory(nil, &fakeRecorder{})
+	f := kms.NewKeyFactory(nil, &fakeRecorder{}, logger.NewNoopLogger())
 
 	_, err := f.Create(t.Context(), "extension://audit/payments")
 	require.ErrorContains(t, err, `unknown extension server "audit"`)

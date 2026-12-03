@@ -44,7 +44,7 @@ var Module = fx.Options(
 			return NewReporter(p.Factory.ForSubsystem("encryption"))
 		},
 		func(p KMSParams, reporter *Reporter) *KeyFactory {
-			return NewKeyFactory(p.Extensions, reporter)
+			return NewKeyFactory(p.Extensions, reporter, p.Logger)
 		},
 		func(p KMSParams, kf *KeyFactory, reporter *Reporter) (*crypto.Vault, error) {
 			if p.Config.Encryption.Default == nil {
