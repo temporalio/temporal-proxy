@@ -1,6 +1,8 @@
 package proxy_test
 
 import (
+	"context"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -8,6 +10,8 @@ import (
 
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/proxy"
+	"go.temporal.io/proxy/internal/transport/connect"
+	"go.temporal.io/proxy/internal/transport/meta"
 )
 
 func TestResolverForStatic(t *testing.T) {
@@ -65,4 +69,51 @@ func TestResolverForSRV(t *testing.T) {
 	t.Cleanup(func() { _ = cc.Close() })
 
 	require.Equal(t, target, cc.CanonicalTarget())
+}
+
+func TestResolverForTemplatedHostDoesNotPinAConnectionPerNamespace(t *testing.T) {
+	t.Parallel()
+
+	// The caller picks the namespace, so each distinct one renders a distinct
+	// dial target.
+	up := prepared(t, config.Upstream{
+		Name:   "per-namespace",
+		Listen: config.ListenConfig{HostPort: "{{ .LocalNamespace }}.acme.example:7233", Insecure: true},
+	})
+
+	res, err := proxy.ResolverFor(up, nil, nil)
+	require.NoError(t, err)
+
+	const limit = 16
+
+	pool := connect.NewPool(connect.WithTransientLimit(limit))
+	t.Cleanup(func() { _ = pool.Close() })
+
+	conn, err := connect.NewLeasedConn(pool.Transient("upstream"), res)
+	require.NoError(t, err)
+
+	// A cancelled call still resolves and pools its connection before gRPC
+	// gives up, so nothing is dialed over the network.
+	const distinct = 256
+
+	keys := make([]string, 0, distinct)
+	for i := range distinct {
+		ctx, cancel := context.WithCancel(meta.WithNamespace(t.Context(), "ns-"+strconv.Itoa(i)))
+		cancel()
+
+		_ = conn.Invoke(ctx, "/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo", nil, nil)
+
+		key, _, _, err := res.Resolve(ctx)
+		require.NoError(t, err)
+		keys = append(keys, "upstream\x00"+key)
+	}
+
+	retained := 0
+	for _, key := range keys {
+		if cc, _ := pool.Conn(key); cc != nil {
+			retained++
+		}
+	}
+
+	require.Equal(t, limit, retained, "idle connections beyond the limit are closed")
 }

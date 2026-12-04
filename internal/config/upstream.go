@@ -87,7 +87,7 @@ type (
 // tls block, and a Cloud upstream must use Cloud namespace names.
 // A templated hostPort is parsed as a template and not checked as a literal
 // host:port; a static hostPort still is. A templated host or server name must
-// end in a literal domain.
+// end in a literal domain, and a templated port must not read request metadata.
 func (u *Upstream) Validate() error {
 	return validation.Validate(
 		"",
@@ -236,8 +236,10 @@ func (u *Upstream) parseTemplates() (host, serverName *template.Template[templat
 
 // templateDomainRule requires a templated hostPort or TLS server name to end
 // its host in a literal domain, so templates only choose labels within a
-// configured domain (or, for hostPort, the port). Templates that fail to
-// parse are already reported by parseTemplates.
+// configured domain (or, for hostPort, the port). It also rejects a templated
+// port that reads request metadata, since a caller could then pick a new dial
+// target, and pooled connection, per request. Templates that fail to parse are
+// already reported by parseTemplates.
 func (u *Upstream) templateDomainRule() validation.Errors {
 	host, serverName, errs := u.parseTemplates()
 	if len(errs) > 0 {
@@ -246,8 +248,16 @@ func (u *Upstream) templateDomainRule() validation.Errors {
 
 	const msg = `must end its host in a literal domain when templated (e.g. "{{ .RemoteNamespace }}.tmprl.cloud:7233")`
 
-	if !endsInLiteralDomain(hostParts(host.Parts())) {
+	hostPart, portPart := splitHostPort(host.Parts())
+	if !endsInLiteralDomain(hostPart) {
 		errs = append(errs, validation.Error{Field: "hostPort", Message: msg})
+	}
+
+	if slices.ContainsFunc(portPart, readsMetadata) {
+		errs = append(errs, validation.Error{
+			Field:   "hostPort",
+			Message: "port must not be read from request metadata; use a literal port or one derived from the namespace",
+		})
 	}
 
 	if !endsInLiteralDomain(serverName.Parts()) {
@@ -475,10 +485,10 @@ func upstreamHostPort() validation.Check[string] {
 	}
 }
 
-// hostParts returns the parts of a hostPort template that make up its host:
-// everything before the last literal ':' that is not part of a "://" scheme
-// separator, or every part when there is none.
-func hostParts(parts []template.Part) []template.Part {
+// splitHostPort divides the parts of a hostPort template at the last literal
+// ':' that is not part of a "://" scheme separator, returning the host parts
+// before it and the port parts after it. With no such ':' every part is host.
+func splitHostPort(parts []template.Part) (host, port []template.Part) {
 	for i, part := range slices.Backward(parts) {
 		if part.Action {
 			continue
@@ -487,12 +497,15 @@ func hostParts(parts []template.Part) []template.Part {
 		text := part.Text
 		for j := len(text) - 1; j >= 0; j-- {
 			if text[j] == ':' && !strings.HasPrefix(text[j:], "://") {
-				return append(slices.Clone(parts[:i]), template.Part{Text: text[:j]})
+				host = append(slices.Clone(parts[:i]), template.Part{Text: text[:j]})
+				port = append([]template.Part{{Text: text[j+1:]}}, parts[i+1:]...)
+
+				return host, port
 			}
 		}
 	}
 
-	return parts
+	return parts, nil
 }
 
 // endsInLiteralDomain reports whether parts contain no actions, or end in
@@ -506,4 +519,13 @@ func endsInLiteralDomain(parts []template.Part) bool {
 	domain, ok := strings.CutPrefix(last.Text, ".")
 
 	return !last.Action && ok && validation.IsHostname()(domain) == nil
+}
+
+// readsMetadata reports whether p is an action that may read request metadata.
+// Variables and template calls count, since either can carry a value read
+// elsewhere in the template.
+func readsMetadata(p template.Part) bool {
+	return p.Action && (strings.Contains(p.Text, "Metadata") ||
+		strings.Contains(p.Text, "$") ||
+		strings.Contains(p.Text, "template"))
 }

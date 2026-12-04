@@ -181,7 +181,7 @@ func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwar
 		return nil, nil, err
 	}
 
-	conn, err := connect.NewConn(p.Pool.Scoped("upstream/"+up.Name), res, connect.WithConnections(up.Connection.PoolSize(up.IsTemplated())))
+	conn, err := pooledConn(p.Pool, "upstream/"+up.Name, res, connect.WithConnections(up.Connection.PoolSize(up.IsTemplated())))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -258,7 +258,7 @@ func cloudAPIConn(p *upstreamParams, up *config.Upstream) (*translation.Registry
 
 	// A single connection, whatever maxConnections says: translated calls are
 	// short control-plane requests, not the long polls a pool spreads out.
-	conn, err := connect.NewConn(p.Pool.Scoped("cloud_api/"+up.Name), res)
+	conn, err := pooledConn(p.Pool, "cloud_api/"+up.Name, res)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create the Cloud API client of upstream %q: %w", up.Name, err)
 	}
@@ -288,4 +288,15 @@ func cloudAPIConn(p *upstreamParams, up *config.Upstream) (*translation.Registry
 	}
 
 	return reg, conn, nil
+}
+
+// pooledConn builds the Conn for res under scope. A static resolver's
+// connection lives as long as the pool, while a templated one renders a target
+// per request, so its connections are transient and closed once idle.
+func pooledConn(pool *connect.Pool, scope string, res connect.Resolver, opts ...connect.ConnOption) (*connect.Conn, error) {
+	if res.IsStatic() {
+		return connect.NewConn(pool.Scoped(scope), res, opts...)
+	}
+
+	return connect.NewLeasedConn(pool.Transient(scope), res, opts...)
 }

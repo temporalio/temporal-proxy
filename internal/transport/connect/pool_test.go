@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"go.temporal.io/proxy/internal/transport/connect"
@@ -120,6 +123,118 @@ func TestPoolClose(t *testing.T) {
 	})
 }
 
+func TestPoolTransientClosesIdleConnections(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := connect.NewPool(connect.WithIdleTimeout(time.Minute))
+		defer func() { _ = p.Close() }()
+
+		lease := p.Transient("dyn")
+
+		idle, release, err := lease("idle", "passthrough:///idle", insecureOpt())
+		require.NoError(t, err)
+		release()
+
+		// Eviction is lazy: the next transient lookup after the timeout notices.
+		time.Sleep(2 * time.Minute)
+
+		_, release, err = lease("other", "passthrough:///other", insecureOpt())
+		require.NoError(t, err)
+		release()
+
+		require.Equal(t, connectivity.Shutdown, idle.GetState())
+
+		again, release, err := lease("idle", "passthrough:///idle", insecureOpt())
+		require.NoError(t, err)
+		release()
+
+		require.NotSame(t, idle, again, "an evicted key is dialed afresh")
+	})
+}
+
+func TestPoolKeepsConnectionsThatAreNotIdle(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := connect.NewPool(connect.WithIdleTimeout(time.Minute))
+		defer func() { _ = p.Close() }()
+
+		lease := p.Transient("dyn")
+
+		busy, release, err := lease("busy", "passthrough:///busy", insecureOpt())
+		require.NoError(t, err)
+		defer release()
+
+		pinned, err := p.Scoped("static")("pinned", "passthrough:///pinned", insecureOpt())
+		require.NoError(t, err)
+
+		time.Sleep(2 * time.Minute)
+
+		_, other, err := lease("other", "passthrough:///other", insecureOpt())
+		require.NoError(t, err)
+		other()
+
+		require.NotEqual(t, connectivity.Shutdown, busy.GetState(), "a leased connection is never closed")
+		require.NotEqual(t, connectivity.Shutdown, pinned.GetState(), "a scoped connection is never closed")
+
+		again, err := p.Scoped("static")("pinned", "passthrough:///pinned", insecureOpt())
+		require.NoError(t, err)
+		require.Same(t, pinned, again)
+	})
+}
+
+func TestPoolTransientLimit(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := connect.NewPool(connect.WithTransientLimit(2))
+		defer func() { _ = p.Close() }()
+
+		lease := p.Transient("dyn")
+		open := func(key string) (*grpc.ClientConn, func()) {
+			cc, release, err := lease(key, "passthrough:///"+key, insecureOpt())
+			require.NoError(t, err)
+
+			return cc, release
+		}
+
+		// Every lookup moves the clock on, so the least recently used is clear.
+		a, release := open("a")
+		release()
+		time.Sleep(time.Second)
+
+		b, releaseB := open("b")
+		time.Sleep(time.Second)
+
+		c, releaseC := open("c")
+		require.Equal(t, connectivity.Shutdown, a.GetState(), "the least recently used idle connection makes room")
+		require.NotEqual(t, connectivity.Shutdown, b.GetState())
+
+		// With every connection leased, the pool goes over its limit rather than
+		// fail the call.
+		d, releaseD := open("d")
+		for _, cc := range []*grpc.ClientConn{b, c, d} {
+			require.NotEqual(t, connectivity.Shutdown, cc.GetState())
+		}
+
+		// Released in turn, so b has been idle longest and d the least.
+		for _, release := range []func(){releaseB, releaseC, releaseD} {
+			release()
+			time.Sleep(time.Second)
+		}
+
+		// The next new connection closes idle ones until the pool is within its
+		// limit again: b and c have been idle longer than d, so both go.
+
+		_, release = open("e")
+		release()
+		require.Equal(t, connectivity.Shutdown, b.GetState())
+		require.Equal(t, connectivity.Shutdown, c.GetState())
+		require.NotEqual(t, connectivity.Shutdown, d.GetState())
+	})
+}
+
 func TestPoolConcurrent(t *testing.T) {
 	t.Parallel()
 
@@ -170,6 +285,33 @@ func TestPoolConcurrent(t *testing.T) {
 
 	close(start)
 	wg.Wait()
+}
+
+func TestPoolTransientConcurrent(t *testing.T) {
+	t.Parallel()
+
+	// Like TestPoolConcurrent, this only proves something under the race
+	// detector: leases, releases, and evictions overlap on a pool small enough
+	// that most new keys evict another.
+	p := connect.NewPool(connect.WithTransientLimit(4))
+	lease := p.Transient("dyn")
+
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			for j := range 20 {
+				key := fmt.Sprintf("key-%d", (i+j)%16)
+				cc, release, err := lease(key, "passthrough:///"+key, insecureOpt())
+				require.NoError(t, err)
+				require.NotEqual(t, connectivity.Shutdown, cc.GetState(), "a leased connection is never closed")
+				release()
+				release() // a second release is a no-op
+			}
+		})
+	}
+
+	wg.Wait()
+	require.NoError(t, p.Close())
 }
 
 func TestPoolConnOrCreate(t *testing.T) {
