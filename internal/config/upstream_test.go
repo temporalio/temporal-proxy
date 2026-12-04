@@ -1204,3 +1204,12 @@ func TestUpstreamTemplatedHostEndsInLiteralDomain(t *testing.T) {
 		})
 	}
 }
+
+func TestNamespaceRulesPanicBeforePrepare(t *testing.T) {
+	t.Parallel()
+
+	r := &config.NamespaceRules{Suffix: ".acct"}
+
+	require.PanicsWithValue(t, "config: NamespaceRules used before Config.Prepare", func() { r.Remote("orders") })
+	require.PanicsWithValue(t, "config: NamespaceRules used before Config.Prepare", func() { r.Local("orders.acct") })
+}
