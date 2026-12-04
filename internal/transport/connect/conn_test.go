@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"go.temporal.io/proxy/internal/transport/connect"
 )
@@ -139,6 +143,107 @@ func TestConnWithConnectionsRoundRobins(t *testing.T) {
 	}
 
 	require.Equal(t, []string{"k#0", "k#1", "k#2", "k#0"}, keys)
+}
+
+func TestLeasedConnHoldsTheLeaseUntilTheCallFinishes(t *testing.T) {
+	t.Parallel()
+
+	addr := serveTCP(t)
+
+	// leased returns a Conn whose factory counts the leases outstanding on one
+	// real connection to addr.
+	leased := func(t *testing.T) (*connect.Conn, *atomic.Int32) {
+		t.Helper()
+
+		cc, err := grpc.NewClient(addr, insecureOpt())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cc.Close() })
+
+		held := new(atomic.Int32)
+		c, err := connect.NewLeasedConn(func(string, string, ...grpc.DialOption) (*grpc.ClientConn, func(), error) {
+			held.Add(1)
+			return cc, func() { held.Add(-1) }, nil
+		}, fakeResolver{key: "k", target: addr})
+		require.NoError(t, err)
+
+		return c, held
+	}
+
+	t.Run("unary", func(t *testing.T) {
+		t.Parallel()
+
+		c, held := leased(t)
+
+		// OnFinish runs inside the call, so it sees the lease the call holds.
+		during := int32(-1)
+		err := c.Invoke(t.Context(), "/test.Service/Unary", &emptypb.Empty{}, &emptypb.Empty{},
+			grpc.OnFinish(func(error) { during = held.Load() }))
+		require.Equal(t, codes.Unimplemented, status.Code(err))
+
+		require.Equal(t, int32(1), during)
+		require.Zero(t, held.Load())
+	})
+
+	t.Run("stream", func(t *testing.T) {
+		t.Parallel()
+
+		c, held := leased(t)
+
+		s, err := c.NewStream(t.Context(), &grpc.StreamDesc{ServerStreams: true}, "/test.Service/Stream")
+		require.NoError(t, err)
+		require.Equal(t, int32(1), held.Load(), "an open stream holds its lease")
+
+		// The server does not know the method, so the stream ends on the first
+		// receive.
+		require.Equal(t, codes.Unimplemented, status.Code(s.RecvMsg(&emptypb.Empty{})))
+		require.Zero(t, held.Load())
+	})
+
+	t.Run("stream that fails to open", func(t *testing.T) {
+		t.Parallel()
+
+		c, held := leased(t)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		_, err := c.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/test.Service/Stream")
+		require.Error(t, err)
+		require.Zero(t, held.Load())
+	})
+
+	t.Run("stream an interceptor answers without opening", func(t *testing.T) {
+		t.Parallel()
+
+		// The interceptor never calls the streamer, so gRPC never runs OnFinish.
+		shortCircuit := grpc.WithStreamInterceptor(func(
+			ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption,
+		) (grpc.ClientStream, error) {
+			return nil, nil //nolint:nilnil // stands in for an interceptor that serves the stream itself
+		})
+
+		cc, err := grpc.NewClient(addr, insecureOpt(), shortCircuit)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cc.Close() })
+
+		released := make(chan struct{})
+		c, err := connect.NewLeasedConn(func(string, string, ...grpc.DialOption) (*grpc.ClientConn, func(), error) {
+			return cc, func() { close(released) }, nil
+		}, fakeResolver{key: "k", target: addr})
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		_, err = c.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/test.Service/Stream")
+		require.NoError(t, err)
+
+		cancel()
+
+		select {
+		case <-released:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the lease was not released once the call's context ended")
+		}
+	})
 }
 
 func TestNewConnRejectsEmptyPool(t *testing.T) {
