@@ -11,13 +11,14 @@ import (
 
 	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/rpc"
+	"go.temporal.io/proxy/internal/transport/meta"
 )
 
 // temporalNamespaceHeader is the gRPC metadata key the Temporal SDK sets to the
 // target namespace of a request (for routing and authorization). The proxy
 // rewrites it local-to-remote alongside the message-body namespace so upstreams
 // that key off the header (for example Temporal Cloud) see the translated name.
-const temporalNamespaceHeader = "temporal-namespace"
+const temporalNamespaceHeader = meta.TemporalNamespaceHeader
 
 // translatingClientStream wraps a ClientStream to translate sent messages local
 // to remote and received messages remote to local.

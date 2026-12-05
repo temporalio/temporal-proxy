@@ -22,6 +22,9 @@ const (
 	VersionHeader = "x-temporal-proxy-version"
 )
 
+// TemporalNamespaceHeader carries the namespace used by Temporal upstreams.
+const TemporalNamespaceHeader = "temporal-namespace"
+
 const (
 	// HTTPGroupUnspecified is no route group. It is the zero value so a target
 	// built without naming one is recognizably incomplete.
@@ -30,6 +33,8 @@ const (
 	HTTPGroupCodecServer
 	// HTTPGroupPProf is the pprof routes.
 	HTTPGroupPProf
+	// HTTPGroupNexus is the dedicated Standalone Nexus HTTP listener.
+	HTTPGroupNexus
 )
 
 type (
@@ -98,7 +103,7 @@ func IsLoopback(ctx context.Context) bool {
 // HTTPGroups returns every declared route group except HTTPGroupUnspecified. A
 // new group is added here alongside its constant.
 func HTTPGroups() []HTTPGroup {
-	return []HTTPGroup{HTTPGroupCodecServer, HTTPGroupPProf}
+	return []HTTPGroup{HTTPGroupCodecServer, HTTPGroupPProf, HTTPGroupNexus}
 }
 
 // WithNamespace returns ctx with namespace set on its outgoing gRPC metadata,
@@ -142,6 +147,8 @@ func (g HTTPGroup) String() string {
 		return "codecServer"
 	case HTTPGroupPProf:
 		return "pprof"
+	case HTTPGroupNexus:
+		return "standaloneNexus"
 	default:
 		return fmt.Sprintf("HTTPGroup(%d)", int(g))
 	}

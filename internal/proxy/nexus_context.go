@@ -62,6 +62,7 @@ func markPayloadContext(ctx context.Context, msg proto.Message) (context.Context
 		*workflowservice.RespondNexusTaskFailedRequest,
 		*command.CompleteWorkflowExecutionCommandAttributes,
 		*command.FailWorkflowExecutionCommandAttributes,
+		*command.CancelWorkflowExecutionCommandAttributes,
 		*update.Response,
 		*workflowservice.RespondActivityTaskCompletedRequest,
 		*workflowservice.RespondActivityTaskCompletedByIdRequest,

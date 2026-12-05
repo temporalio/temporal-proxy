@@ -45,6 +45,8 @@ message HTTPTarget {
     // GROUP_PPROF is the pprof routes, which serve the runtime's profiles
     // under /debug/pprof.
     GROUP_PPROF = 2;
+    // GROUP_NEXUS identifies the Standalone Nexus HTTP listener.
+    GROUP_NEXUS = 3;
   }
   // group is the route group the request reached.
   Group group = 1;

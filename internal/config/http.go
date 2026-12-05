@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"net"
+	"slices"
 
 	"go.temporal.io/proxy/pkg/validation"
 )
@@ -12,9 +14,10 @@ type (
 	// insecure, and tls keys. Each group carries its own CORS and auth, since
 	// their callers differ.
 	HTTP struct {
-		Listen      ListenConfig `yaml:",inline"`
-		CodecServer CodecServer  `yaml:"codecServer"`
-		PProf       PProf        `yaml:"pprof"`
+		Listen          ListenConfig    `yaml:",inline"`
+		CodecServer     CodecServer     `yaml:"codecServer"`
+		PProf           PProf           `yaml:"pprof"`
+		StandaloneNexus StandaloneNexus `yaml:"standaloneNexus"`
 	}
 
 	// routeGroup is a set of routes served by the shared HTTP listener. Each
@@ -38,7 +41,10 @@ type (
 // such group has it, because a browser will not send a token over plaintext.
 // The listener's own /healthz belongs to no group and is never authenticated.
 func (h *HTTP) Validate() error {
-	return validateGroups(&h.Listen, h.groups())
+	return errors.Join(
+		validateGroups(&h.Listen, h.groups()),
+		validation.Validate("", validation.Nested("standaloneNexus", &h.StandaloneNexus), h.distinctListenersRule()),
+	)
 }
 
 // groups lists every route group the listener can serve. A new group is a
@@ -60,7 +66,28 @@ func (h *HTTP) referentialRules(known map[string]struct{}) []validation.Rule {
 		}
 	}
 
+	for _, g := range h.StandaloneNexus.groups() {
+		rules = append(rules, g.group.authConfig().referentialRules("http.standaloneNexus."+g.name+".auth.external", known)...)
+	}
+
 	return rules
+}
+
+func (h *HTTP) distinctListenersRule() validation.Rule {
+	return validation.WhenRules(
+		func() bool {
+			address := h.StandaloneNexus.Listen.HostPort
+			_, port, err := net.SplitHostPort(address)
+			return err == nil && port != "0" && address == h.Listen.HostPort &&
+				h.StandaloneNexus.enabled() && slices.ContainsFunc(h.groups(), func(group namedGroup) bool { return group.group.enabled() })
+		},
+		func() validation.Errors {
+			return validation.Errors{{
+				Subject: "standaloneNexus", Field: "hostPort",
+				Message: "must differ from http.hostPort",
+			}}
+		},
+	)
 }
 
 // validateGroups applies the listener rules for the enabled groups among

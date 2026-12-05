@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/proxy/internal/httpserver"
 	"go.temporal.io/proxy/internal/kms"
 	"go.temporal.io/proxy/internal/metrics"
+	"go.temporal.io/proxy/internal/nexusserver"
 	"go.temporal.io/proxy/internal/pprofserver"
 	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/transport/connect"
@@ -96,6 +97,7 @@ func New(in Inputs, overrides ...fx.Option) *fx.App {
 		httpserver.Module,
 		kms.Module,
 		metrics.Module,
+		nexusserver.Module,
 		pprofserver.Module,
 		protoutil.Module,
 		fx.WithLogger(func(l logger.Logger) fxevent.Logger { return &eventLogger{log: l} }),

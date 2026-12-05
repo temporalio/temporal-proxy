@@ -165,6 +165,8 @@ func (c *Config) validate() error {
 
 	rules = append(rules, c.Auth.referentialRules("auth.external", knownExtensions)...)
 	rules = append(rules, c.HTTP.referentialRules(knownExtensions)...)
+	rules = append(rules, c.HTTP.nexusReferentialRules(&c.Routing)...)
+	rules = append(rules, c.HTTP.nexusServiceRule(c.AllowedServices.Allowed()))
 	rules = append(rules, c.Routing.referentialRules(known)...)
 	rules = append(rules, c.Encryption.referentialRules(knownExtensions)...)
 	return validation.Validate("", rules...)
