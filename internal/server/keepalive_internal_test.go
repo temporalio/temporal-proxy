@@ -23,7 +23,7 @@ func TestKeepaliveEnforcement(t *testing.T) {
 	}{
 		{
 			// The zero policy is gRPC's own default, which the gateway had before:
-			// it refuses pings on a connection with no open call.
+			// on a connection with no open call it allows one ping every two hours.
 			name:   "gRPC default refuses pings without a call",
 			policy: keepalive.EnforcementPolicy{},
 			pings:  5,
@@ -95,14 +95,14 @@ func TestKeepaliveEnforcement(t *testing.T) {
 				}
 			}()
 
-			for i := range tc.pings {
-				if i > 0 {
-					time.Sleep(tc.every)
-				}
-				require.NoError(t, framer.WritePing(false, [8]byte{byte(i)}))
-			}
-
 			if tc.goAway {
+				for i := range tc.pings {
+					if i > 0 {
+						time.Sleep(tc.every)
+					}
+					require.NoError(t, framer.WritePing(false, [8]byte{byte(i)}))
+				}
+
 				select {
 				case code, ok := <-goAways:
 					require.True(t, ok, "connection closed without a GOAWAY")
@@ -114,7 +114,10 @@ func TestKeepaliveEnforcement(t *testing.T) {
 				return
 			}
 
-			for range tc.pings {
+			// gRPC times each ping when it reads it, so each interval starts at the
+			// previous ping's ack rather than at its write.
+			for i := range tc.pings {
+				require.NoError(t, framer.WritePing(false, [8]byte{byte(i)}))
 				select {
 				case <-acks:
 				case code, ok := <-goAways:
@@ -122,6 +125,7 @@ func TestKeepaliveEnforcement(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("ping not acknowledged")
 				}
+				time.Sleep(tc.every)
 			}
 
 			select {
@@ -131,4 +135,16 @@ func TestKeepaliveEnforcement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewDefaultsKeepaliveEnforcement(t *testing.T) {
+	t.Parallel()
+
+	// Options apply after New sets its defaults, so this one sees them.
+	var got keepalive.EnforcementPolicy
+	_, err := New(optFunc(func(o *options) { got = o.keepalive }))
+	require.NoError(t, err)
+
+	// Temporal SDKs ping every 30s, including while no call is open.
+	require.Equal(t, keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}, got)
 }
