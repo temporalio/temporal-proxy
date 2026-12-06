@@ -17,6 +17,7 @@ import (
 	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/test/bufconn"
 
 	"go.temporal.io/proxy/internal/transport/creds"
@@ -35,6 +36,17 @@ const (
 	// turning Stop into an immediate kill: an already-answered call still flushes.
 	minShutdownTimeout = 50 * time.Millisecond
 )
+
+// defaultKeepaliveEnforcement admits the keepalive pings Temporal SDKs send,
+// with the policy a Temporal Service frontend applies by default
+// (frontend.keepAliveMinTime and frontend.keepAlivePermitWithoutStream). The
+// SDKs ping every 30s, including when no call is open, and gRPC's own default
+// refuses both: it allows one ping every five minutes and none while idle,
+// answering with a GOAWAY that closes the connection and the calls on it.
+var defaultKeepaliveEnforcement = keepalive.EnforcementPolicy{
+	MinTime:             10 * time.Second,
+	PermitWithoutStream: true,
+}
 
 type (
 	// Server is a gRPC server with a built-in health service and a
@@ -95,6 +107,7 @@ type (
 		streamInterceptors []grpc.StreamServerInterceptor
 		unknownHandler     grpc.StreamHandler
 		serverCodec        encoding.CodecV2
+		keepalive          keepalive.EnforcementPolicy
 	}
 
 	optFunc func(*options)
@@ -110,8 +123,8 @@ type (
 
 // New constructs a [Server]. When no options are supplied, it uses insecure
 // credentials, a default health check that always reports SERVING,
-// [logger.Default], a five second drain budget, and context.Background for
-// [WithContext].
+// [logger.Default], a five second drain budget, context.Background for
+// [WithContext], and the keepalive policy of a Temporal Service frontend.
 func New(sopts ...Option) (*Server, error) {
 	opts := &options{
 		creds:           creds.NewListener(creds.Insecure()),
@@ -119,6 +132,7 @@ func New(sopts ...Option) (*Server, error) {
 		healthCheck:     defaultHealthCheck(),
 		logger:          logger.Default(),
 		shutdownTimeout: defaultShutdownTimeout,
+		keepalive:       defaultKeepaliveEnforcement,
 	}
 	for _, opt := range sopts {
 		opt.apply(opts)
@@ -467,7 +481,7 @@ func (s *Server) runHealthCheck(ctx context.Context) {
 // set so it carries the same interceptor chain, and differs only in being
 // credential-free and in marking its streams with [markLoopback].
 func (o *options) serverOptions(creds grpc.ServerOption) []grpc.ServerOption {
-	opts := []grpc.ServerOption{creds}
+	opts := []grpc.ServerOption{creds, grpc.KeepaliveEnforcementPolicy(o.keepalive)}
 	if len(o.streamInterceptors) > 0 {
 		opts = append(opts, grpc.ChainStreamInterceptor(o.streamInterceptors...))
 	}
