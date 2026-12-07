@@ -2,8 +2,9 @@
 // request types at the gRPC boundary, without the caller needing to know the
 // concrete message type for a given method.
 //
-// [Extractor] reads the namespace from an encoded request by resolving its
-// message type from a descriptor registry and a type registry.
+// [Extractor] reads what an encoded request addresses (its namespace, workflow ID
+// and task queue) by resolving its message type from a descriptor registry and a
+// type registry.
 //
 // [Translator] rewrites namespace names inside decoded messages, driven by a
 // direction function, using a per-message-type plan cache that WarmService

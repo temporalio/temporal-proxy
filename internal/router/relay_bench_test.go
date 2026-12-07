@@ -110,7 +110,7 @@ func benchRelayConn(b *testing.B) *grpc.ClientConn {
 		grpc.ForceServerCodecV2(router.Codec()),
 		grpc.ChainStreamInterceptor(
 			serverRep.StreamInterceptor(),
-			router.PeekInterceptor(extractor, allowlist),
+			router.PeekInterceptor(router.NewReflector(extractor), allowlist),
 		),
 		grpc.UnknownServiceHandler(router.Handler(d, allowlist)),
 	)
