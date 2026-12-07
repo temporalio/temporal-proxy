@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/router"
 	"go.temporal.io/proxy/pkg/logger"
 	"go.temporal.io/proxy/pkg/logger/tag"
@@ -33,10 +34,14 @@ func TestDirectorResolve(t *testing.T) {
 		return func(any, grpc.ServerStream) error { served = upstream; return nil }
 	}
 
+	prod := &namespace.Binding{Upstream: "prod"}
 	rep, reg := newTestReporter(t, "primary", "prod")
 	d := router.NewDirector(
 		mux,
-		map[string]grpc.StreamHandler{"primary": handler("primary"), "prod": handler("prod")},
+		map[string]router.Target{
+			"primary": {Upstream: "primary", Binding: &namespace.Binding{}, Handle: handler("primary")},
+			"prod":    {Upstream: "prod", Binding: prod, Handle: handler("prod")},
+		},
 		rep,
 		nil,
 	)
@@ -44,6 +49,7 @@ func TestDirectorResolve(t *testing.T) {
 	target, err := d.Resolve(t.Context(), "/svc/Method", "prod-1", nil)
 	require.NoError(t, err)
 	require.Equal(t, "prod", target.Upstream)
+	require.Same(t, prod, target.Binding)
 	require.NoError(t, target.Handle(nil, nil))
 	require.Equal(t, "prod", served)
 
@@ -110,7 +116,7 @@ func TestDirectorLogsRoutingDecision(t *testing.T) {
 	log := logger.NewTestLogger()
 	d := router.NewDirector(
 		mux,
-		map[string]grpc.StreamHandler{"primary": func(any, grpc.ServerStream) error { return nil }},
+		map[string]router.Target{"primary": {Upstream: "primary", Binding: &namespace.Binding{}, Handle: func(any, grpc.ServerStream) error { return nil }}},
 		rep,
 		log,
 	)

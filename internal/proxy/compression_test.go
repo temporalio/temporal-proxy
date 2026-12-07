@@ -19,7 +19,6 @@ import (
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/metrics"
 	"go.temporal.io/proxy/internal/proxy"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/codec"
 	"go.temporal.io/proxy/pkg/compress"
 )
@@ -64,7 +63,7 @@ func TestCodecInterceptorCompressesPerNamespace(t *testing.T) {
 				return nil
 			}
 
-			ctx := meta.WithNamespace(t.Context(), tc.ns)
+			ctx := withIdentity(t.Context(), tc.ns, tc.ns, tc.ns)
 			resp := &workflowservice.StartWorkflowExecutionRequest{}
 			require.NoError(t, interceptor(ctx, "/svc/Start", startRequest(tc.payload), resp, nil, invoker))
 
@@ -197,7 +196,7 @@ func TestCodecInterceptorCompressesBeforeSealing(t *testing.T) {
 		return nil
 	}
 
-	ctx := meta.WithNamespace(t.Context(), "orders")
+	ctx := withIdentity(t.Context(), "orders", "orders", "orders")
 	resp := &workflowservice.StartWorkflowExecutionRequest{}
 	require.NoError(t, interceptor(ctx, "/svc/Start", startRequest(proto.CloneOf(original)), resp, nil, invoker))
 
@@ -221,10 +220,10 @@ func TestCodecInterceptorReportsCompression(t *testing.T) {
 			Default: &config.CompressionPolicy{Algorithm: config.CompressionZstd, MinBytes: new(64)},
 		}),
 		CompressionReporter: newCompressionReporter(reg),
-	}, proxy.WithRemoteNamespace(func(ns string) string { return ns + ".a1b2c" }))
+	})
 	require.NoError(t, err)
 
-	ctx := meta.WithNamespace(t.Context(), "orders")
+	ctx := withIdentity(t.Context(), "orders", "orders.a1b2c", "orders.a1b2c")
 	req := startRequest(compressiblePayload(), testPayload("json/plain", `"small"`))
 	require.NoError(t, interceptor(ctx, "/svc/Start", req, &workflowservice.StartWorkflowExecutionRequest{}, nil, respondWith()))
 
@@ -304,7 +303,7 @@ func TestCodecInterceptorReportsDecodeFailures(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			ctx := meta.WithNamespace(t.Context(), "orders")
+			ctx := withIdentity(t.Context(), "orders", "orders", "orders")
 			resp := &workflowservice.StartWorkflowExecutionRequest{}
 			require.Error(t, interceptor(ctx, "/svc/Start", startRequest(), resp, nil, respondWith(tc.payload)))
 

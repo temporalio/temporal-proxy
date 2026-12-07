@@ -25,35 +25,44 @@ import (
 
 	"go.temporal.io/proxy/internal/metrics"
 	"go.temporal.io/proxy/internal/proxy"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/codec"
 	"go.temporal.io/proxy/pkg/crypto"
 )
 
-// TestEncryptionSealsUnderTheRemoteNamespace pins the label a sealed payload
-// carries. Labeling with the local name fails the translated row; translating
-// an absent namespace fails the empty row, since Remote("") is the bare suffix.
-func TestEncryptionSealsUnderTheRemoteNamespace(t *testing.T) {
+// TestCodecLabelFromIdentity pins the label a sealed payload carries: the
+// identity's Label, not its Local or Wire name. Labeling with Wire fails the
+// first row; labeling with Local fails it too; building a label for an absent
+// identity fails the second.
+func TestCodecLabelFromIdentity(t *testing.T) {
 	t.Parallel()
 
-	suffix := proxy.WithRemoteNamespace(func(ns string) string { return ns + ".acct" })
-
 	tests := []struct {
-		name  string
-		local string
-		opts  []proxy.InterceptorOption
-		want  string
+		name string
+		ctx  func(*testing.T) context.Context
+		want string
 	}{
-		{name: "translated", local: "orders", opts: []proxy.InterceptorOption{suffix}, want: "orders.acct"},
-		{name: "empty namespace stays empty", local: "", opts: []proxy.InterceptorOption{suffix}, want: ""},
-		{name: "untranslated", local: "orders", want: "orders"},
+		{
+			name: "label differs from wire",
+			ctx:  func(t *testing.T) context.Context { return withIdentity(t.Context(), "orders", "orders.b", "orders.a") },
+			want: "orders.a",
+		},
+		{
+			name: "absent identity",
+			ctx:  func(t *testing.T) context.Context { return t.Context() },
+			want: "",
+		},
+		{
+			name: "untranslated",
+			ctx:  func(t *testing.T) context.Context { return withIdentity(t.Context(), "orders", "orders", "orders") },
+			want: "orders",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			sealed := sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), tc.local, tc.opts...)
+			sealed := sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), tc.ctx(t))
 
 			label, ok := sealed.GetMetadata()[codec.MetadataEncryptionNamespace]
 			require.True(t, ok)
@@ -82,24 +91,23 @@ func TestEncryptionComparesTheRemoteNamespace(t *testing.T) {
 		{name: "permissive mismatch", mode: crypto.BindingPermissive, sealedIn: "billing", wantCount: true, wantResult: "success"},
 	}
 
-	suffix := proxy.WithRemoteNamespace(func(ns string) string { return ns + ".acct" })
-
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			v := realVault(t, tc.mode)
-			theirs := sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), tc.sealedIn, suffix)
+			sealedIn := withIdentity(t.Context(), tc.sealedIn, tc.sealedIn+".acct", tc.sealedIn+".acct")
+			theirs := sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), sealedIn)
 
 			reg := prometheus.NewRegistry()
 			interceptor, err := proxy.CodecInterceptor(
 				proxy.CodecOptions{DecodeLimiter: testLimiter(), ResponseLimit: testResponseLimit, Vault: v, Reporter: bindingReporter(reg)},
-				suffix,
 			)
 			require.NoError(t, err)
 
 			resp := &workflowservice.StartWorkflowExecutionRequest{}
-			err = interceptor(meta.WithNamespace(t.Context(), "orders"), "/method", startRequest(), resp, nil, respondWith(theirs))
+			ctx := withIdentity(t.Context(), "orders", "orders.acct", "orders.acct")
+			err = interceptor(ctx, "/method", startRequest(), resp, nil, respondWith(theirs))
 
 			if tc.wantErr {
 				require.ErrorContains(t, err, "different namespace")
@@ -134,7 +142,7 @@ func TestEncryptionExemptsNexusPayloads(t *testing.T) {
 
 	theirs := func(t *testing.T) *common.Payload {
 		t.Helper()
-		return sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), "billing")
+		return sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), withIdentity(t.Context(), "billing", "billing", "billing"))
 	}
 
 	historyWith := func(attrs *history.HistoryEvent) *workflowservice.GetWorkflowExecutionHistoryResponse {
@@ -243,7 +251,7 @@ func TestEncryptionExemptsNexusPayloads(t *testing.T) {
 				return nil
 			}
 
-			err = interceptor(meta.WithNamespace(t.Context(), "orders"), "/method", startRequest(), reply, nil, invoker)
+			err = interceptor(withIdentity(t.Context(), "orders", "orders", "orders"), "/method", startRequest(), reply, nil, invoker)
 			if tc.wantErr {
 				require.ErrorContains(t, err, "different namespace")
 				return
@@ -287,7 +295,7 @@ func TestCodecsDecodeComparesTheNamedNamespace(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			theirs := sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), "billing")
+			theirs := sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), withIdentity(t.Context(), "billing", "billing", "billing"))
 
 			opened, err := codecs.Decode(t.Context(), "orders", tc.remote, []*common.Payload{theirs})
 			if tc.wantErr {
@@ -333,12 +341,11 @@ func TestCodecsEncodeLabelsWithTheRemoteName(t *testing.T) {
 // sealThroughInterceptor seals one json payload through an encrypting
 // interceptor on v for a request in local, and returns it as the upstream
 // received it.
-func sealThroughInterceptor(t *testing.T, v proxy.Vault, local string, opts ...proxy.InterceptorOption) *common.Payload {
+func sealThroughInterceptor(t *testing.T, v proxy.Vault, ctx context.Context) *common.Payload {
 	t.Helper()
 
 	interceptor, err := proxy.CodecInterceptor(
 		proxy.CodecOptions{DecodeLimiter: testLimiter(), ResponseLimit: testResponseLimit, Vault: v, Encrypt: true, Reporter: bindingReporter(prometheus.NewRegistry())},
-		opts...,
 	)
 	require.NoError(t, err)
 
@@ -348,7 +355,6 @@ func sealThroughInterceptor(t *testing.T, v proxy.Vault, local string, opts ...p
 		return nil
 	}
 
-	ctx := meta.WithNamespace(t.Context(), local)
 	require.NoError(t, interceptor(ctx, "/method", startRequest(testPayload("json/plain", `"x"`)),
 		&workflowservice.StartWorkflowExecutionRequest{}, nil, invoker))
 	require.Equal(t, codec.EncryptionEncoding, string(sent.GetMetadata()[codec.MetadataEncoding]))

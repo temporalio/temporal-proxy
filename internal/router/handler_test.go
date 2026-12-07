@@ -9,7 +9,6 @@ import (
 	"net"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -25,10 +24,10 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/proxy/internal/metrics"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/router"
 	"go.temporal.io/proxy/internal/server"
 	"go.temporal.io/proxy/internal/services"
-	"go.temporal.io/proxy/internal/transport/meta"
 )
 
 type (
@@ -63,6 +62,13 @@ type (
 
 	// handlerDirector routes every request to handle, served in process.
 	handlerDirector struct {
+		handle  grpc.StreamHandler
+		binding *namespace.Binding
+	}
+
+	// unboundDirector returns a Target with no Binding, which production never
+	// builds.
+	unboundDirector struct {
 		handle grpc.StreamHandler
 	}
 
@@ -495,8 +501,8 @@ func TestHandlerServesATargetsHandlerInProcess(t *testing.T) {
 
 	// A Target's handler gets the gateway's own stream: the first message, replayed
 	// from the peek buffer, decodes into the handler's type; the routed namespace,
-	// not the one the caller sent, is on the outgoing metadata; and what the
-	// handler sets on the stream reaches the caller.
+	// not one the caller sent as metadata, is the identity on its context; and
+	// what the handler sets on the stream reaches the caller.
 	type seen struct{ service, namespace string }
 	got := make(chan seen, 1)
 
@@ -505,7 +511,7 @@ func TestHandlerServesATargetsHandlerInProcess(t *testing.T) {
 		if err := ss.RecvMsg(req); err != nil {
 			return err
 		}
-		got <- seen{service: req.GetService(), namespace: meta.NamespaceFrom(ss.Context())}
+		got <- seen{service: req.GetService(), namespace: namespace.From(ss.Context()).Local}
 
 		if err := ss.SetHeader(metadata.Pairs("x-header", "h")); err != nil {
 			return err
@@ -526,7 +532,7 @@ func TestHandlerServesATargetsHandlerInProcess(t *testing.T) {
 	relayConn := dialBufconn(t, relayLis)
 	t.Cleanup(func() { _ = relayConn.Close() })
 
-	ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "forged")
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-temporal-proxy-namespace", "forged")
 	var header, trailer metadata.MD
 	resp := new(grpc_health_v1.HealthCheckResponse)
 	err := relayConn.Invoke(
@@ -545,32 +551,57 @@ func TestHandlerServesATargetsHandlerInProcess(t *testing.T) {
 	require.Equal(t, []string{"t"}, trailer.Get("x-trailer"))
 }
 
-func TestHandlerStampsNamespace(t *testing.T) {
+func TestHandlerBindsIdentity(t *testing.T) {
 	t.Parallel()
 
-	upstream, got := capturingUpstream(t)
+	suffix, err := namespace.NewRules("", ".acct", nil)
+	require.NoError(t, err)
 
-	relayLis := bufconn.Listen(1024 * 1024)
-	relay := grpc.NewServer(
-		grpc.ForceServerCodecV2(router.Codec()),
-		grpc.ChainStreamInterceptor(router.PeekInterceptor(&recordingReflector{ns: "orders"}, stubAllowlist{})),
-		grpc.UnknownServiceHandler(router.Handler(stubDirector{upstream: "u", cc: upstream}, stubAllowlist{})),
-	)
-	serve(t, relay, relayLis)
-
-	client := dialBufconn(t, relayLis)
-
-	// The client sends a spoofed namespace header; the router must overwrite it
-	// with the value it extracted via the Reflector before forwarding.
-	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(meta.NamespaceHeader, "spoofed"))
-	_ = client.Invoke(ctx, "/test.v1.Echo/Ping", &grpc_health_v1.HealthCheckRequest{}, new(grpc_health_v1.HealthCheckResponse))
-
-	select {
-	case ns := <-got:
-		require.Equal(t, "orders", ns)
-	case <-time.After(2 * time.Second):
-		t.Fatal("upstream never received a request")
+	cases := []struct {
+		name   string
+		peeked string
+		want   *namespace.Identity
+	}{
+		{
+			name:   "namespace",
+			peeked: "orders",
+			want:   &namespace.Identity{Upstream: "u", Local: "orders", Wire: "orders.acct", Label: "orders"},
+		},
+		{name: "no namespace", peeked: ""},
 	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := make(chan *namespace.Identity, 1)
+			handle := func(_ any, ss grpc.ServerStream) error {
+				got <- namespace.From(ss.Context())
+				return ss.SendMsg(&grpc_health_v1.HealthCheckResponse{})
+			}
+
+			director := handlerDirector{handle: handle, binding: &namespace.Binding{Upstream: "u", Wire: suffix}}
+			conn := relayTo(t, &recordingReflector{ns: tc.peeked}, director)
+
+			err := conn.Invoke(t.Context(), "/test.v1.Echo/Ping", &grpc_health_v1.HealthCheckRequest{}, new(grpc_health_v1.HealthCheckResponse))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, <-got)
+		})
+	}
+}
+
+func TestHandlerRejectsTargetWithoutBinding(t *testing.T) {
+	t.Parallel()
+
+	// A Target without a Binding would forward a request whose namespace no
+	// later stage can map, so the handler refuses it instead.
+	handle := func(_ any, ss grpc.ServerStream) error {
+		return ss.SendMsg(&grpc_health_v1.HealthCheckResponse{})
+	}
+	conn := relayTo(t, &recordingReflector{ns: "orders"}, unboundDirector{handle: handle})
+
+	err := conn.Invoke(t.Context(), "/test.v1.Echo/Ping", &grpc_health_v1.HealthCheckRequest{}, new(grpc_health_v1.HealthCheckResponse))
+	require.Equal(t, codes.Internal, status.Code(err))
 }
 
 func TestHandlerRequiresPeekInterceptor(t *testing.T) {
@@ -613,11 +644,20 @@ func TestHandlerRequiresPeekInterceptor(t *testing.T) {
 }
 
 func (d handlerDirector) Resolve(context.Context, string, string, map[string][]string) (router.Target, error) {
+	b := d.binding
+	if b == nil {
+		b = &namespace.Binding{}
+	}
+
+	return router.Target{Upstream: "in-process", Binding: b, Handle: d.handle}, nil
+}
+
+func (d unboundDirector) Resolve(context.Context, string, string, map[string][]string) (router.Target, error) {
 	return router.Target{Upstream: "in-process", Handle: d.handle}, nil
 }
 
 func (s stubDirector) Resolve(context.Context, string, string, map[string][]string) (router.Target, error) {
-	return router.Target{Upstream: s.upstream, Handle: router.ForwardTo(s.cc)}, nil
+	return router.Target{Upstream: s.upstream, Binding: &namespace.Binding{}, Handle: router.ForwardTo(s.cc)}, nil
 }
 
 func (stubReflector) Namespace(string, []byte) string { return "" }
@@ -643,14 +683,14 @@ func (r *recordingReflector) snapshot() (calls int, method string, payload []byt
 	return r.calls, r.method, bytes.Clone(r.payload)
 }
 
-func (d *recordingDirector) Resolve(_ context.Context, method, namespace string, md map[string][]string) (router.Target, error) {
+func (d *recordingDirector) Resolve(_ context.Context, method, ns string, md map[string][]string) (router.Target, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls++
 	d.method = method
-	d.namespace = namespace
+	d.namespace = ns
 	d.md = md
-	return router.Target{Upstream: "test-upstream", Handle: router.ForwardTo(d.cc)}, nil
+	return router.Target{Upstream: "test-upstream", Binding: &namespace.Binding{}, Handle: router.ForwardTo(d.cc)}, nil
 }
 
 func (d *recordingDirector) snapshot() (calls int, method, namespace string, md map[string][]string) {
@@ -659,26 +699,23 @@ func (d *recordingDirector) snapshot() (calls int, method, namespace string, md 
 	return d.calls, d.method, d.namespace, d.md
 }
 
-// capturingUpstream is an in-process gRPC server that records the namespace
-// header from the first stream it receives.
-func capturingUpstream(t *testing.T) (*grpc.ClientConn, <-chan string) {
+// relayTo serves Handler over d behind the peek interceptor with r, and
+// returns a client connection to it.
+func relayTo(t *testing.T, r router.Reflector, d router.Director) *grpc.ClientConn {
 	t.Helper()
 
-	got := make(chan string, 1)
 	lis := bufconn.Listen(1024 * 1024)
-	srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, ss grpc.ServerStream) error {
-		md, _ := metadata.FromIncomingContext(ss.Context())
-		vals := md.Get(meta.NamespaceHeader)
-		if len(vals) == 0 {
-			got <- ""
-		} else {
-			got <- vals[len(vals)-1]
-		}
-		return nil
-	}))
-	serve(t, srv, lis)
+	relay := grpc.NewServer(
+		grpc.ForceServerCodecV2(router.Codec()),
+		grpc.ChainStreamInterceptor(router.PeekInterceptor(r, stubAllowlist{})),
+		grpc.UnknownServiceHandler(router.Handler(d, stubAllowlist{})),
+	)
+	serve(t, relay, lis)
 
-	return dialBufconn(t, lis), got
+	conn := dialBufconn(t, lis)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return conn
 }
 
 func dialBufconn(t testing.TB, lis *bufconn.Listener) *grpc.ClientConn {

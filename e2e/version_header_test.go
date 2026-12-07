@@ -7,12 +7,17 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	cloudnamespace "go.temporal.io/cloud-sdk/api/namespace/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/dataplane/dataplanetest"
 	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/internal/version"
 )
+
+// internalNamespaceHeader is the header the proxy once used to carry a
+// request's namespace internally. No upstream may receive it.
+const internalNamespaceHeader = "x-temporal-proxy-namespace"
 
 // TestEndToEndTheCloudAPIConnectionCarriesTheProxyVersion covers the second hop
 // a request can take onto Temporal Cloud. A translated method leaves the
@@ -37,7 +42,7 @@ func TestEndToEndTheCloudAPIConnectionCarriesTheProxyVersion(t *testing.T) {
 	})
 
 	_, err := f.Client().ListNamespaces(
-		f.Context(),
+		metadata.AppendToOutgoingContext(f.Context(), internalNamespaceHeader, "forged"),
 		&workflowservice.ListNamespacesRequest{},
 		grpc.WaitForReady(true),
 	)
@@ -45,6 +50,7 @@ func TestEndToEndTheCloudAPIConnectionCarriesTheProxyVersion(t *testing.T) {
 
 	require.NotNil(t, cloud.request(), "the Cloud API must have been called")
 	require.Equal(t, []string{version.Version}, cloud.metadata().Get(meta.VersionHeader))
+	require.Empty(t, cloud.metadata().Get(internalNamespaceHeader), "the internal namespace header never leaves the proxy")
 }
 
 // TestEndToEndOnlyTheCloudUpstreamIsSentTheProxyVersion is the hybrid
@@ -74,9 +80,11 @@ func TestEndToEndOnlyTheCloudUpstreamIsSentTheProxyVersion(t *testing.T) {
 		},
 	})
 
-	// A namespace matching the rule is served by Cloud.
+	// A namespace matching the rule is served by Cloud. The client also forges
+	// the reserved namespace header, which must not reach either upstream.
+	forged := metadata.AppendToOutgoingContext(f.Context(), internalNamespaceHeader, "forged")
 	_, err := f.Client().QueryWorkflow(
-		f.Context(),
+		forged,
 		&workflowservice.QueryWorkflowRequest{Namespace: "payments.a1b2c"},
 		grpc.WaitForReady(true),
 	)
@@ -84,7 +92,7 @@ func TestEndToEndOnlyTheCloudUpstreamIsSentTheProxyVersion(t *testing.T) {
 
 	// Every other namespace is served by the Temporal Service.
 	_, err = f.Client().QueryWorkflow(
-		f.Context(),
+		forged,
 		&workflowservice.QueryWorkflowRequest{Namespace: "orders"},
 		grpc.WaitForReady(true),
 	)
@@ -96,4 +104,7 @@ func TestEndToEndOnlyTheCloudUpstreamIsSentTheProxyVersion(t *testing.T) {
 	require.NotNil(t, onprem.Metadata(), "the Temporal Service must have been called")
 	require.Empty(t, onprem.Metadata().Get(meta.VersionHeader),
 		"a self-hosted Temporal Service is not told the proxy's version")
+
+	require.Empty(t, cloud.Metadata().Get(internalNamespaceHeader), "the internal namespace header never leaves the proxy")
+	require.Empty(t, onprem.Metadata().Get(internalNamespaceHeader), "the internal namespace header never leaves the proxy")
 }

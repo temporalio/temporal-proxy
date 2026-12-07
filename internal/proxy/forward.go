@@ -17,10 +17,16 @@ import (
 	"go.temporal.io/proxy/internal/services"
 )
 
-// transportHeaders are the inbound hop's own headers, which describe that hop
-// rather than the request. gRPC sets its own on the outbound call and rejects a
-// pseudo-header supplied as metadata, so they are dropped rather than forwarded.
-var transportHeaders = []string{"user-agent", ":authority", "content-type"}
+var (
+	// transportHeaders are the inbound hop's own headers, which describe that hop
+	// rather than the request. gRPC sets its own on the outbound call and rejects a
+	// pseudo-header supplied as metadata, so they are dropped rather than forwarded.
+	transportHeaders = []string{"user-agent", ":authority", "content-type"}
+
+	// reservedHeaders once carried values the proxy vouched for. A client sending
+	// one is dropped rather than relayed under the proxy's name.
+	reservedHeaders = []string{"x-temporal-proxy-namespace"}
+)
 
 type (
 	// Forwarder forwards any method to a single upstream, typing each request and
@@ -231,10 +237,10 @@ func (f *Forwarder) resolveMethod(fullMethod string) *methodInfo {
 }
 
 // forwardContext turns the inbound request's metadata into outgoing metadata for
-// the upstream call, minus the transport headers, without displacing a value
-// already set on the outgoing context. Templated upstream resolution reads the
-// caller's headers for its Metadata from there, so this is load-bearing rather
-// than merely polite.
+// the upstream call, minus the transport and reserved headers, without
+// displacing a value already set on the outgoing context. Templated upstream
+// resolution reads the caller's headers for its Metadata from there, so this is
+// load-bearing rather than merely polite.
 func forwardContext(ctx context.Context) context.Context {
 	incoming, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
@@ -243,6 +249,10 @@ func forwardContext(ctx context.Context) context.Context {
 
 	incoming = incoming.Copy()
 	for _, key := range transportHeaders {
+		incoming.Delete(key)
+	}
+
+	for _, key := range reservedHeaders {
 		incoming.Delete(key)
 	}
 

@@ -10,6 +10,7 @@ import (
 
 	"go.temporal.io/proxy/internal/cloud"
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/pkg/testutil"
 	"go.temporal.io/proxy/pkg/validation"
 )
@@ -83,7 +84,7 @@ func TestNamespaceRules_Local(t *testing.T) {
 
 			cfg, err := config.Load(strings.NewReader(tc.yaml))
 			require.NoError(t, err)
-			require.Equal(t, tc.want, cfg.Upstreams[0].Namespaces.Rules.Local(tc.remoteNS))
+			require.Equal(t, tc.want, wireRules(cfg, 0).Local(tc.remoteNS))
 		})
 	}
 }
@@ -150,7 +151,7 @@ func TestNamespaceRules_Remote(t *testing.T) {
 
 			cfg, err := config.Load(strings.NewReader(tc.yaml))
 			require.NoError(t, err)
-			require.Equal(t, tc.want, cfg.Upstreams[0].Namespaces.Rules.Remote(tc.localNS))
+			require.Equal(t, tc.want, wireRules(cfg, 0).Remote(tc.localNS))
 		})
 	}
 }
@@ -667,28 +668,6 @@ func TestUpstreamOutboundTLS(t *testing.T) {
 	}
 }
 
-func TestNamespaceRulesConfigured(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		rules config.NamespaceRules
-		want  bool
-	}{
-		{"empty", config.NamespaceRules{}, false},
-		{"prefix set", config.NamespaceRules{Prefix: "acme-"}, true},
-		{"suffix set", config.NamespaceRules{Suffix: "-prod"}, true},
-		{"override set", config.NamespaceRules{Overrides: []config.NamespaceMapping{{Local: "a", Remote: "b"}}}, true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, tt.want, tt.rules.Configured())
-		})
-	}
-}
-
 func TestUpstream_IsCloud(t *testing.T) {
 	t.Parallel()
 
@@ -987,7 +966,7 @@ func TestUpstreamCloudSuffixRoundTrip(t *testing.T) {
 				}},
 			}
 			require.NoError(t, cfg.Prepare())
-			rules := &cfg.Upstreams[0].Namespaces.Rules
+			rules := wireRules(cfg, 0)
 			require.Equal(t, tt.remote, rules.Remote(tt.local))
 			require.NoError(t, cloud.ValidateNamespace(rules.Remote(tt.local)))
 			require.Equal(t, tt.local, rules.Local(tt.remote))
@@ -1250,11 +1229,57 @@ func TestUpstreamTemplatedPortIsNotReadFromMetadata(t *testing.T) {
 	}
 }
 
-func TestNamespaceRulesPanicBeforePrepare(t *testing.T) {
+func TestUpstreamListBinding(t *testing.T) {
 	t.Parallel()
 
-	r := &config.NamespaceRules{Suffix: ".acct"}
+	cfg, err := config.Load(strings.NewReader(`
+hostPort: 127.0.0.1:7233
+upstreams:
+  - name: a
+    hostPort: 127.0.0.1:7234
+    namespaces:
+      rules:
+        suffix: .a
+  - name: b
+    hostPort: 127.0.0.1:7235
+    namespaces:
+      bindingLabelsFrom: a
+      rules:
+        suffix: .b
+`))
+	require.NoError(t, err)
 
-	require.PanicsWithValue(t, "config: NamespaceRules used before Config.Prepare", func() { r.Remote("orders") })
-	require.PanicsWithValue(t, "config: NamespaceRules used before Config.Prepare", func() { r.Local("orders.acct") })
+	cases := []struct {
+		name     string
+		upstream int
+		want     namespace.Identity
+	}{
+		{
+			name:     "own rules",
+			upstream: 0,
+			want:     namespace.Identity{Upstream: "a", Local: "orders", Wire: "orders.a", Label: "orders.a"},
+		},
+		{
+			name:     "labels from another upstream",
+			upstream: 1,
+			want:     namespace.Identity{Upstream: "b", Local: "orders", Wire: "orders.b", Label: "orders.a"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			b := cfg.Upstreams.Binding(&cfg.Upstreams[tc.upstream])
+			require.Equal(t, tc.want, b.Identify("orders"))
+		})
+	}
+}
+
+func TestUpstreamListBindingPanicsBeforePrepare(t *testing.T) {
+	t.Parallel()
+
+	ul := config.UpstreamList{{Name: "a", Namespaces: config.NamespaceConfig{Rules: config.NamespaceRules{Suffix: ".a"}}}}
+
+	require.PanicsWithValue(t, "config: NamespaceRules used before Config.Prepare", func() { ul.Binding(&ul[0]) })
 }

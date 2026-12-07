@@ -309,20 +309,27 @@ func (ul UpstreamList) MaxResponseLimit() ByteSize {
 	return limit
 }
 
-// BindingRules returns the rules that derive the binding label for payloads
-// sealed or opened through u: those of the upstream its bindingLabelsFrom
-// names, or u's own when it names none. Validation guarantees the named
-// upstream exists.
-func (ul UpstreamList) BindingRules(u *Upstream) *NamespaceRules {
+// Binding returns u's namespace binding: its own rules for request names and,
+// for payload labels, the rules of the upstream its bindingLabelsFrom names, or
+// its own when it names none. Validation guarantees the named upstream exists.
+// Panics if the rules were never prepared by [Config.Prepare].
+func (ul UpstreamList) Binding(u *Upstream) namespace.Binding {
+	wire := &u.Namespaces.Rules
+	wire.mustBeCompiled()
+
+	label := wire
 	if from := u.Namespaces.BindingLabelsFrom; from != "" {
 		for i := range ul {
 			if ul[i].Name == from {
-				return &ul[i].Namespaces.Rules
+				label = &ul[i].Namespaces.Rules
+				break
 			}
 		}
 	}
 
-	return &u.Namespaces.Rules
+	label.mustBeCompiled()
+
+	return namespace.Binding{Upstream: u.Name, Wire: wire.compiled, Label: label.compiled}
 }
 
 // bindingLabelsRule requires every bindingLabelsFrom to name another upstream in
@@ -374,26 +381,6 @@ func (c *NamespaceConfig) Validate() error {
 	)
 }
 
-// Local returns the local namespace name that corresponds to remoteNS. If an
-// override matches it wins; otherwise the configured Prefix and Suffix are
-// stripped from remoteNS. Panics if the rules were never prepared by
-// [Config.Prepare].
-func (r *NamespaceRules) Local(remoteNS string) string {
-	r.mustBeCompiled()
-
-	return r.compiled.Local(remoteNS)
-}
-
-// Remote returns the remote namespace name that corresponds to localNS. If an
-// override matches it wins; otherwise localNS is wrapped with the configured
-// Prefix and Suffix. Panics if the rules were never prepared by
-// [Config.Prepare].
-func (r *NamespaceRules) Remote(localNS string) string {
-	r.mustBeCompiled()
-
-	return r.compiled.Remote(localNS)
-}
-
 // Validate checks that override entries are complete and that no local or
 // remote name is mapped more than once.
 func (r *NamespaceRules) Validate() error {
@@ -416,14 +403,7 @@ func (r *NamespaceRules) Validate() error {
 	return validation.Validate("", rules...)
 }
 
-// Configured reports whether the rules translate anything. When false the
-// prefix, suffix, and overrides are all empty and Remote and Local are identity,
-// so callers can skip installing translation entirely.
-func (r *NamespaceRules) Configured() bool {
-	return r.Prefix != "" || r.Suffix != "" || len(r.Overrides) > 0
-}
-
-// compile builds the mapping that Remote and Local use.
+// compile builds the mapping a [namespace.Binding] uses.
 func (r *NamespaceRules) compile() error {
 	overrides := make([]namespace.Override, len(r.Overrides))
 	for i, m := range r.Overrides {

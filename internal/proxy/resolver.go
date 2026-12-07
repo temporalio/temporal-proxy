@@ -15,10 +15,10 @@ import (
 	"google.golang.org/grpc/status"
 
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/template"
 	"go.temporal.io/proxy/internal/transport/connect"
 	"go.temporal.io/proxy/internal/transport/creds"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/internal/transport/resolve"
 	"go.temporal.io/proxy/pkg/logger"
 	"go.temporal.io/proxy/pkg/logger/tag"
@@ -27,8 +27,8 @@ import (
 
 type (
 	// DynamicResolver is a [connect.Resolver] that renders an upstream's dial
-	// target (and optional TLS server name) per request from the local
-	// namespace and request metadata. It always reports IsStatic as false, so a
+	// target (and optional TLS server name) per request from the request's
+	// [namespace.Identity] and metadata. It always reports IsStatic as false, so a
 	// [connect.Conn] built from it resolves lazily on every call. A non-templated
 	// hostPort renders to itself, so a DynamicResolver also serves upstreams with
 	// a fixed address. Construct one with NewDynamicResolver.
@@ -37,7 +37,6 @@ type (
 		host       *template.Template[template.UpstreamContext]
 		scheme     string
 		serverName *template.Template[template.UpstreamContext]
-		remote     func(string) string
 		opts       func(d RouteData) ([]grpc.DialOption, error)
 		logger     logger.Logger
 	}
@@ -57,8 +56,7 @@ type (
 
 // NewDynamicResolver builds a DynamicResolver for the prepared upstream up,
 // using its parsed hostPort and TLS server-name templates, and applies opts. By
-// default the remote namespace equals the local one and no dial options are
-// added; use WithRemoteNamespacer and WithOptionsFactory to change that.
+// default no dial options are added; use WithOptionsFactory to change that.
 func NewDynamicResolver(up *config.Upstream, opts ...ResolverOption) *DynamicResolver {
 	host, serverName := up.Templates()
 
@@ -67,7 +65,6 @@ func NewDynamicResolver(up *config.Upstream, opts ...ResolverOption) *DynamicRes
 		host:       host,
 		scheme:     literalScheme(host),
 		serverName: serverName,
-		remote:     func(s string) string { return s },
 		opts:       func(RouteData) ([]grpc.DialOption, error) { return nil, nil },
 	}
 
@@ -76,12 +73,6 @@ func NewDynamicResolver(up *config.Upstream, opts ...ResolverOption) *DynamicRes
 	}
 
 	return r
-}
-
-// WithRemoteNamespacer sets the function that maps the local namespace to the
-// remote one, making RemoteNamespace available to the templates.
-func WithRemoteNamespacer(f func(string) string) ResolverOption {
-	return func(r *DynamicResolver) { r.remote = f }
 }
 
 // WithOptionsFactory sets the function that produces the dial options for a
@@ -122,13 +113,7 @@ func ResolverFor(
 	opts = append(opts, grpc.WithResolvers(resolve.NewSRVBuilder()))
 
 	if upstream.IsTemplated() {
-		translator := func(s string) string { return s }
-		if upstream.Namespaces.Rules.Configured() {
-			translator = upstream.Namespaces.Rules.Remote
-		}
-
 		resolverOpts := []ResolverOption{
-			WithRemoteNamespacer(translator),
 			WithOptionsFactory(func(data RouteData) ([]grpc.DialOption, error) {
 				cred, err := dialer.DialOption(data.ResolvedServerName)
 				if err != nil {
@@ -171,11 +156,9 @@ func (r *DynamicResolver) IsStatic() bool {
 // render, the rendered address or server name is not a plain host, or the
 // options factory errors; nothing is dialed in those cases.
 func (r *DynamicResolver) Resolve(ctx context.Context) (string, string, []grpc.DialOption, error) {
-	localNS := meta.NamespaceFrom(ctx)
-	data := template.UpstreamContext{
-		LocalNamespace:  localNS,
-		RemoteNamespace: r.remote(localNS),
-		Metadata:        lastMetadataValues(ctx),
+	data := template.UpstreamContext{Metadata: lastMetadataValues(ctx)}
+	if id := namespace.From(ctx); id != nil {
+		data.LocalNamespace, data.RemoteNamespace = id.Local, id.Wire
 	}
 
 	target, err := r.host.Render(data)
@@ -237,7 +220,7 @@ func (r *DynamicResolver) Resolve(ctx context.Context) (string, string, []grpc.D
 		r.logger.Debug(
 			"resolved upstream target",
 			tag.String("upstream", r.name),
-			tag.String("localNamespace", localNS),
+			tag.String("localNamespace", data.LocalNamespace),
 			tag.String("remoteNamespace", data.RemoteNamespace),
 			tag.String("target", target),
 			tag.String("serverName", svrName),

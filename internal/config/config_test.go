@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/services"
 	"go.temporal.io/proxy/pkg/validation"
 )
@@ -739,7 +740,7 @@ upstreams:
 `))
 	require.NoError(t, err)
 
-	rules := &cfg.Upstreams[0].Namespaces.Rules
+	rules := wireRules(cfg, 0)
 	require.Equal(t, "legacy-prod.acct", rules.Remote("legacy"))
 	require.Equal(t, "legacy", rules.Local("legacy-prod.acct"))
 	require.Equal(t, "payments.acct", rules.Remote("payments"))
@@ -751,7 +752,7 @@ func TestConfigPrepareGoBuiltOverridesTranslate(t *testing.T) {
 	cfg := preparedWithRules(t, config.NamespaceRules{
 		Overrides: []config.NamespaceMapping{{Local: "a", Remote: "b"}},
 	})
-	require.Equal(t, "b", cfg.Upstreams[0].Namespaces.Rules.Remote("a"))
+	require.Equal(t, "b", wireRules(cfg, 0).Remote("a"))
 }
 
 func TestConfigPrepareRecompiles(t *testing.T) {
@@ -763,7 +764,7 @@ func TestConfigPrepareRecompiles(t *testing.T) {
 
 	cfg.Upstreams[0].Namespaces.Rules.Overrides[0].Remote = "c"
 	require.NoError(t, cfg.Prepare())
-	require.Equal(t, "c", cfg.Upstreams[0].Namespaces.Rules.Remote("a"))
+	require.Equal(t, "c", wireRules(cfg, 0).Remote("a"))
 }
 
 func TestConfigPrepareFailureClearsCompiledState(t *testing.T) {
@@ -773,16 +774,7 @@ func TestConfigPrepareFailureClearsCompiledState(t *testing.T) {
 	cfg.Listen.HostPort = "not a host port"
 	require.Error(t, cfg.Prepare())
 
-	rules := &cfg.Upstreams[0].Namespaces.Rules
-	require.Panics(t, func() { rules.Remote("a") })
-}
-
-func TestNamespaceRulesPanicsBeforePrepare(t *testing.T) {
-	t.Parallel()
-
-	rules := &config.NamespaceRules{Suffix: ".acct"}
-	require.Panics(t, func() { rules.Remote("a") })
-	require.Panics(t, func() { rules.Local("a.acct") })
+	require.Panics(t, func() { cfg.Upstreams.Binding(&cfg.Upstreams[0]) })
 }
 
 // preparedWithRules returns a minimal prepared config whose only upstream uses
@@ -801,4 +793,10 @@ func preparedWithRules(t *testing.T, rules config.NamespaceRules) *config.Config
 	require.NoError(t, cfg.Prepare())
 
 	return cfg
+}
+
+// wireRules returns the compiled rules the upstream at i translates request
+// names with.
+func wireRules(cfg *config.Config, i int) namespace.Rules {
+	return cfg.Upstreams.Binding(&cfg.Upstreams[i]).Wire
 }
