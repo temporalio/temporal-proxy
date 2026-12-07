@@ -1150,9 +1150,9 @@ func TestUpstreamTemplatedHostEndsInLiteralDomain(t *testing.T) {
 		{name: "fully qualified suffix", hostPort: "{{ .RemoteNamespace }}.acme.example.:7233"},
 		{name: "scheme prefix", hostPort: "dns:///{{ .RemoteNamespace }}.acme.example:7233"},
 		{name: "srv target", hostPort: "srv:///_grpc._tcp.{{ .RemoteNamespace }}.svc"},
-		{name: "templated port", hostPort: `127.0.0.1:{{ index .Metadata "port" }}`},
-		{name: "templated port on ipv6", hostPort: `[::1]:{{ index .Metadata "port" }}`},
-		{name: "domain suffix and templated port", hostPort: `{{ .RemoteNamespace }}.acme.example:{{ index .Metadata "port" }}`},
+		{name: "templated port", hostPort: "127.0.0.1:{{ .LocalNamespace }}"},
+		{name: "templated port on ipv6", hostPort: "[::1]:{{ .LocalNamespace }}"},
+		{name: "domain suffix and templated port", hostPort: "{{ .RemoteNamespace }}.acme.example:{{ .LocalNamespace }}"},
 		{name: "templated label mid-host", hostPort: `{{ .RemoteNamespace }}.{{ index .Metadata "dc" }}.acme.example:7233`},
 		{name: "server name suffix", hostPort: "acme.example:7233", serverName: "{{ .RemoteNamespace }}.sni.example"},
 		{name: "whole host", hostPort: `{{ index .Metadata "x-upstream" }}`, wantTuples: [][2]string{hostPortErr}},
@@ -1201,6 +1201,51 @@ func TestUpstreamTemplatedHostEndsInLiteralDomain(t *testing.T) {
 			}
 
 			require.ElementsMatch(t, tt.wantTuples, got)
+		})
+	}
+}
+
+func TestUpstreamTemplatedPortIsNotReadFromMetadata(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		hostPort string
+		wantErr  bool
+	}{
+		{name: "literal port", hostPort: "{{ .RemoteNamespace }}.acme.example:7233"},
+		{name: "port from namespace", hostPort: "127.0.0.1:{{ .LocalNamespace }}"},
+		{name: "port from literal action", hostPort: `127.0.0.1:{{ "7233" }}`},
+		{name: "metadata in host label", hostPort: `{{ .RemoteNamespace }}.{{ index .Metadata "dc" }}.acme.example:7233`},
+		{name: "metadata port", hostPort: `127.0.0.1:{{ index .Metadata "port" }}`, wantErr: true},
+		{name: "metadata port on ipv6", hostPort: `[::1]:{{ index .Metadata "port" }}`, wantErr: true},
+		{name: "metadata port after scheme", hostPort: `dns:///{{ .RemoteNamespace }}.acme.example:{{ .Metadata.port }}`, wantErr: true},
+		{name: "metadata port suffix", hostPort: `acme.example:72{{ index .Metadata "port" }}`, wantErr: true},
+		{name: "metadata port in block", hostPort: `acme.example:{{ with .Metadata }}{{ index . "port" }}{{ end }}`, wantErr: true},
+		{
+			name:     "metadata port through a variable",
+			hostPort: `{{ $p := index .Metadata "port" }}{{ .RemoteNamespace }}.acme.example:{{ $p }}`,
+			wantErr:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			up := &config.Upstream{Name: "u", Listen: config.ListenConfig{HostPort: tt.hostPort}}
+
+			err := up.Validate()
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+
+			var errs validation.Errors
+			require.ErrorAs(t, err, &errs)
+			require.Len(t, errs, 1)
+			require.Equal(t, "hostPort", errs[0].Field)
+			require.Contains(t, errs[0].Message, "port must not be read from request metadata")
 		})
 	}
 }

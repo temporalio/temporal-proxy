@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"crypto/tls"
+	"fmt"
 	"net"
 	"testing"
 
@@ -21,10 +22,14 @@ import (
 // templated upstreams whose templates render the same target each send their
 // own credential. Their templates differ only in spacing, which is enough to
 // pass the per-upstream hostPort uniqueness check while rendering identically.
+// The port is a quoted literal inside the action, so both stay templated.
 func TestTemplatedUpstreamsRenderingOneTargetKeepTheirOwnCredentials(t *testing.T) {
 	t.Parallel()
 
 	up := dataplanetest.NewTLSUpstream(t)
+
+	_, port, err := net.SplitHostPort(up.Addr())
+	require.NoError(t, err)
 
 	listen := func(hostPort string) config.ListenConfig {
 		l := up.Listen()
@@ -44,23 +49,19 @@ func TestTemplatedUpstreamsRenderingOneTargetKeepTheirOwnCredentials(t *testing.
 		Upstreams: config.UpstreamList{
 			{
 				Name:        "a",
-				Listen:      listen(`127.0.0.1:{{ index .Metadata "x-upstream-port" }}`),
+				Listen:      listen(fmt.Sprintf(`127.0.0.1:{{ %q }}`, port)),
 				Credentials: &config.CredentialConfig{Static: &config.StaticCredentialConfig{APIKey: "key-a"}},
 			},
 			{
 				Name:        "b",
-				Listen:      listen(`127.0.0.1:{{index .Metadata "x-upstream-port"}}`),
+				Listen:      listen(fmt.Sprintf(`127.0.0.1:{{%q}}`, port)),
 				Credentials: &config.CredentialConfig{Static: &config.StaticCredentialConfig{APIKey: "key-b"}},
 			},
 		},
 	})
 
-	_, port, err := net.SplitHostPort(up.Addr())
-	require.NoError(t, err)
-
 	query := func(ns string) metadata.MD {
-		ctx := metadata.AppendToOutgoingContext(f.Context(), "x-upstream-port", port)
-		_, err := f.Client().QueryWorkflow(ctx, &workflowservice.QueryWorkflowRequest{Namespace: ns}, grpc.WaitForReady(true))
+		_, err := f.Client().QueryWorkflow(f.Context(), &workflowservice.QueryWorkflowRequest{Namespace: ns}, grpc.WaitForReady(true))
 		require.NoError(t, err)
 
 		return up.Metadata()

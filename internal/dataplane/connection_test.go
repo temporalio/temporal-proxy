@@ -2,6 +2,7 @@ package dataplane_test
 
 import (
 	"bytes"
+	"net"
 	"slices"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/dataplane/dataplanetest"
+	"go.temporal.io/proxy/internal/transport/connect"
 	"go.temporal.io/proxy/pkg/codec"
 	"go.temporal.io/proxy/pkg/compress"
 )
@@ -169,4 +171,56 @@ func TestUpstreamCallsSpreadAcrossMaxConnections(t *testing.T) {
 			require.Len(t, up.Peers(), tt.wantPeers)
 		})
 	}
+}
+
+// A templated upstream renders a target per request, so its connections must
+// be ones the pool can close once idle; a static upstream's never are. The pool
+// keeps one transient connection here, so the second target evicts the first.
+func TestTemplatedUpstreamConnectionsAreEvictable(t *testing.T) {
+	t.Parallel()
+
+	upA, upB, static := dataplanetest.NewUpstream(t), dataplanetest.NewUpstream(t), dataplanetest.NewUpstream(t)
+
+	cfg := testConfig()
+	cfg.Routing = config.Routing{
+		DefaultUpstream: "dynamic",
+		Rules:           []config.RoutingRule{{Upstream: "static", Match: config.RoutingMatch{Namespace: "static"}}},
+	}
+	cfg.Upstreams = config.UpstreamList{
+		{Name: "static", Listen: static.Listen(), Connection: config.ConnectionConfig{MaxConnections: 1}},
+		{
+			Name:       "dynamic",
+			Listen:     config.ListenConfig{HostPort: "127.0.0.1:{{ .LocalNamespace }}", Insecure: true},
+			Connection: config.ConnectionConfig{MaxConnections: 1},
+		},
+	}
+
+	d := newTestDeps(t, cfg)
+	d.pool = connect.NewPool(connect.WithTransientLimit(1))
+	t.Cleanup(func() { _ = d.pool.Close() })
+
+	client := workflowservice.NewWorkflowServiceClient(dialGateway(t, startPlane(t, d)))
+
+	portOf := func(addr string) string {
+		_, port, err := net.SplitHostPort(addr)
+		require.NoError(t, err)
+
+		return port
+	}
+
+	for _, ns := range []string{portOf(upA.Addr()), portOf(upB.Addr()), "static"} {
+		_, err := client.QueryWorkflow(t.Context(), &workflowservice.QueryWorkflowRequest{Namespace: ns}, grpc.WaitForReady(true))
+		require.NoError(t, err)
+	}
+
+	dynamicKey := func(addr string) string { return "upstream/dynamic\x00" + addr + "\x00" }
+
+	_, err := d.pool.Conn(dynamicKey(upA.Addr()))
+	require.ErrorIs(t, err, connect.ErrKeyNotFound, "the idle templated connection makes room")
+
+	_, err = d.pool.Conn(dynamicKey(upB.Addr()))
+	require.NoError(t, err)
+
+	_, err = d.pool.Conn("upstream/static\x00" + static.Addr())
+	require.NoError(t, err, "a static upstream's connection is never evicted")
 }
