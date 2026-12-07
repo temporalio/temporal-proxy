@@ -76,6 +76,29 @@ func TestMatcher(t *testing.T) {
 	}
 }
 
+func TestMatcherIsLiteral(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		pattern string
+		want    bool
+	}{
+		{pattern: "orders", want: true},
+		{pattern: "prod-*"},
+		{pattern: "*-prod"},
+		{pattern: "*prod*"},
+		{pattern: "*"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.pattern, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, tt.want, match.MustCompile(tt.pattern).IsLiteral())
+		})
+	}
+}
+
 func TestCompileEmbeddedStar(t *testing.T) {
 	t.Parallel()
 

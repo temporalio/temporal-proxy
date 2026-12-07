@@ -131,7 +131,7 @@ func TestCodecServerEncodeOpensThroughTheGateway(t *testing.T) {
 }
 
 // TestCodecServerDecodesTheRemoteNamespaceCloudSendsAfterTranslation proves
-// the reason [codecserver.OverrideMap] exists: a Cloud UI names the namespace
+// why the codec server resolves names: a Cloud UI names the namespace
 // it sees on the wire, which is the remote (translated) name, not the local
 // one an operator's encryption.overrides key is written under. The codec
 // server must resolve the remote name back to the local one before it ever
@@ -185,14 +185,14 @@ func TestCodecServerDecodesTheRemoteNamespaceCloudSendsAfterTranslation(t *testi
 	require.Equal(t, wireEncryptedMarker, string(sealed[0].GetMetadata()[wireEncoding]))
 
 	// Send the remote name, the one the upstream (and so the Cloud UI) knows
-	// "ns1" by, not the local name the override map and encryption.overrides
-	// key are written under.
+	// "ns1" by, not the local name its encryption.overrides key is written
+	// under.
 	opened := decodeThroughCodecServer(t, f, sealed, "ns1.a8x72")
 	require.Len(t, opened, 1)
 	require.True(t, proto.Equal(secret, opened[0]), "decode must still open the payload")
 
 	// The decisive check: the vault must never see the remote spelling. If the
-	// override map did nothing, the decrypt this /decode call performed would
+	// resolver did nothing, the decrypt this /decode call performed would
 	// be labeled with the raw header value instead.
 	requireNoLabelValue(t, f, "test_encryption_vault_ops_total", "namespace", "ns1.a8x72")
 }
@@ -523,4 +523,79 @@ func TestCodecServerEncodeLabelsTheRemoteName(t *testing.T) {
 	}), grpc.WaitForReady(true))
 	require.NoError(t, err)
 	require.True(t, proto.Equal(secret, resp.GetQueryResult().GetPayloads()[0]))
+}
+
+// TestCodecServerOpensBindingLabelsFromPayloads covers an upstream that takes
+// its payload labels from another upstream, as during a migration between
+// Temporal Services. A payload sealed through the gateway is bound to the
+// source upstream's name, so the codec server must open it whether the caller
+// names the namespace by its local name or by the name the routed upstream
+// knows. Binding to the name the caller sent fails both.
+func TestCodecServerOpensBindingLabelsFromPayloads(t *testing.T) {
+	t.Parallel()
+
+	oldUp := dataplanetest.NewUpstream(t)
+	newUp := dataplanetest.NewUpstream(t)
+
+	cfg := &config.Config{
+		Listen:  config.ListenConfig{HostPort: "127.0.0.1:0"},
+		Routing: config.Routing{DefaultUpstream: "new"},
+		Upstreams: config.UpstreamList{
+			{
+				Name:       "old",
+				Listen:     oldUp.Listen(),
+				Namespaces: config.NamespaceConfig{Rules: config.NamespaceRules{Suffix: ".old"}},
+			},
+			{
+				Name:   "new",
+				Listen: newUp.Listen(),
+				Namespaces: config.NamespaceConfig{
+					BindingLabelsFrom: "old",
+					Rules:             config.NamespaceRules{Suffix: ".new"},
+				},
+			},
+		},
+		Encryption: config.Encryption{
+			Enabled:          true,
+			NamespaceBinding: config.NamespaceBindingStrict,
+			Default:          &config.KeyPolicy{URI: testingKeyURI(t), Duration: time.Hour},
+		},
+		HTTP: config.HTTP{
+			Listen:      config.ListenConfig{HostPort: "127.0.0.1:0", Insecure: true},
+			CodecServer: config.CodecServer{Enabled: true},
+		},
+	}
+
+	f := dataplanetest.Start(t, cfg)
+
+	secret := &common.Payload{
+		Metadata: map[string][]byte{wireEncoding: []byte("json/plain")},
+		Data:     []byte(`"migrating"`),
+	}
+
+	_, err := f.Client().QueryWorkflow(f.Context(), &workflowservice.QueryWorkflowRequest{
+		Namespace: "ns1",
+		Execution: &common.WorkflowExecution{WorkflowId: "wf-1"},
+		Query: &query.WorkflowQuery{
+			QueryType: "state",
+			QueryArgs: &common.Payloads{Payloads: []*common.Payload{secret}},
+		},
+	}, grpc.WaitForReady(true))
+	require.NoError(t, err)
+
+	reqs := newUp.Requests()
+	require.Len(t, reqs, 1)
+
+	got, ok := reqs[0].(*workflowservice.QueryWorkflowRequest)
+	require.True(t, ok)
+
+	sealed := got.GetQuery().GetQueryArgs().GetPayloads()
+	require.Len(t, sealed, 1)
+	require.Equal(t, wireEncryptedMarker, string(sealed[0].GetMetadata()[wireEncoding]))
+
+	for _, name := range []string{"ns1", "ns1.new"} {
+		opened := decodeThroughCodecServer(t, f, sealed, name)
+		require.Len(t, opened, 1, name)
+		require.True(t, proto.Equal(secret, opened[0]), "decode named %q must open the payload", name)
+	}
 }

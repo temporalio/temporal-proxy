@@ -77,6 +77,38 @@ func (m *Mux) Switch(ns string, md map[string][]string) (string, Outcome) {
 	return m.def, outcomeFor(m.def, OutcomeDefault)
 }
 
+// Serves reports whether some request naming ns could route to upstream, for
+// callers that know only a namespace. A rule matching ns that also constrains
+// metadata serves ns when the request carries that metadata, so its upstream
+// counts alongside the one a request without metadata reaches. named is true
+// when the rule a request without metadata reaches routes to upstream and its
+// namespace pattern is ns itself rather than a glob or the default. The system
+// upstream is never chosen, since ns names a namespace.
+func (m *Mux) Serves(ns, upstream string) (serves, named bool) {
+	if upstream == "" {
+		return false, false
+	}
+
+	for _, rule := range m.rules {
+		if !rule.ns.Match(ns) {
+			continue
+		}
+
+		if len(rule.meta) > 0 {
+			serves = serves || rule.upstream == upstream
+			continue
+		}
+
+		if rule.upstream == upstream {
+			return true, rule.ns.IsLiteral()
+		}
+
+		return serves, false
+	}
+
+	return serves || m.def == upstream, false
+}
+
 // matches reports whether the rule accepts a request with the given namespace
 // and metadata: the namespace must match and, for every metadata key the rule
 // constrains, at least one of the request's values for that key must match.

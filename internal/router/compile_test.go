@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/router"
 )
 
@@ -108,6 +109,77 @@ func TestMuxFor(t *testing.T) {
 			require.Equal(t, tt.outcome, outcome)
 		})
 	}
+}
+
+// TestMuxForServes pins Serves on rules compiled from config. A rule that
+// omits its namespace matches every name, so its upstream serves every name;
+// compiling an omitted namespace to the empty literal instead fails the
+// "metadata-only rule" row, and treating glob patterns as naming a namespace
+// fails the "glob rule" row.
+func TestMuxForServes(t *testing.T) {
+	t.Parallel()
+
+	mux := router.MuxFor(prepared(t, config.Routing{
+		DefaultUpstream: "primary",
+		Rules: []config.RoutingRule{
+			{Upstream: "orders-up", Match: config.RoutingMatch{Namespace: "orders"}},
+			{Upstream: "prod", Match: config.RoutingMatch{Namespace: "prod-*"}},
+			{Upstream: "dc-b", Match: config.RoutingMatch{Metadata: map[string]string{"x-dc": "b"}}},
+		},
+	}))
+
+	tests := []struct {
+		name       string
+		ns         string
+		upstream   string
+		wantServes bool
+		wantNamed  bool
+	}{
+		{name: "literal rule", ns: "orders", upstream: "orders-up", wantServes: true, wantNamed: true},
+		{name: "glob rule", ns: "prod-1", upstream: "prod", wantServes: true},
+		{name: "metadata-only rule", ns: "billing", upstream: "dc-b", wantServes: true},
+		{name: "default past metadata-only rule", ns: "billing", upstream: "primary", wantServes: true},
+		{name: "unreachable upstream", ns: "billing", upstream: "prod"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			serves, named := mux.Serves(tt.ns, tt.upstream)
+			require.Equal(t, tt.wantServes, serves)
+			require.Equal(t, tt.wantNamed, named)
+		})
+	}
+}
+
+// TestMuxForServesIndex pins a metadata rule that can only pick the
+// upstream the request reaches anyway: "orders" goes to cloud with or without
+// x-env, so the codec server must resolve it there rather than also reading it
+// as a local name on onprem, which labels it differently.
+func TestMuxForServesIndex(t *testing.T) {
+	t.Parallel()
+
+	mux := router.MuxFor(prepared(t, config.Routing{
+		DefaultUpstream: "cloud",
+		Rules: []config.RoutingRule{
+			{Upstream: "onprem", Match: config.RoutingMatch{Namespace: "legacy-*"}},
+			{Upstream: "cloud", Match: config.RoutingMatch{Metadata: map[string]string{"x-env": "prod"}}},
+		},
+	}))
+
+	acct, err := namespace.NewRules("", ".acct", nil)
+	require.NoError(t, err)
+
+	idx, err := namespace.NewIndex([]namespace.Binding{
+		{Upstream: "onprem"},
+		{Upstream: "cloud", Wire: acct, Label: acct},
+	}, mux.Serves, nil)
+	require.NoError(t, err)
+
+	got, err := idx.Resolve("orders")
+	require.NoError(t, err)
+	require.Equal(t, namespace.Identity{Upstream: "cloud", Local: "orders", Wire: "orders.acct", Label: "orders.acct"}, got)
 }
 
 // prepared returns r after preparing it inside a minimal config with one

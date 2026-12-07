@@ -65,6 +65,12 @@ func MustCompile(pattern string) Matcher {
 	return m
 }
 
+// IsLiteral reports whether the pattern has no wildcard, so it matches exactly
+// one string.
+func (m Matcher) IsLiteral() bool {
+	return m.kind == literal
+}
+
 // Match reports whether s satisfies the compiled pattern.
 func (m Matcher) Match(s string) bool {
 	switch m.kind {

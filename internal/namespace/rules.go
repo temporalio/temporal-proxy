@@ -72,11 +72,16 @@ func (r Rules) Local(remote string) string {
 		return local
 	}
 
-	return strings.TrimPrefix(strings.TrimSuffix(remote, r.suffix), r.prefix)
+	return r.strip(remote)
 }
 
 // Configured reports whether the rules change any name. When false, Remote and
 // Local are the identity, so callers can skip translation entirely.
 func (r Rules) Configured() bool {
 	return r.prefix != "" || r.suffix != "" || len(r.toRemote) > 0
+}
+
+// strip returns remote with the prefix and suffix removed, ignoring overrides.
+func (r Rules) strip(remote string) string {
+	return strings.TrimPrefix(strings.TrimSuffix(remote, r.suffix), r.prefix)
 }
