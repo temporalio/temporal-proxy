@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/transport/meta"
 )
 
@@ -35,10 +36,12 @@ type (
 		err     error
 	}
 
-	// peekReflector records what it was asked to reflect and returns a fixed
-	// namespace. The interceptor calls it inline, so no locking is needed.
+	// peekReflector records what it was asked to reflect and returns fixed
+	// attributes, with ns as the namespace. The interceptor calls it inline, so no
+	// locking is needed.
 	peekReflector struct {
 		ns      string
+		extra   protoutil.Attributes
 		calls   int
 		method  string
 		payload []byte
@@ -54,7 +57,10 @@ func TestPeekInterceptorAttachesTargetAndReplaysFirstFrame(t *testing.T) {
 	first, err := proto.Marshal(&grpc_health_v1.HealthCheckRequest{Service: "abc"})
 	require.NoError(t, err)
 
-	reflector := &peekReflector{ns: "orders"}
+	reflector := &peekReflector{
+		ns:    "orders",
+		extra: protoutil.Attributes{WorkflowID: "order-42", TaskQueue: "orders-q"},
+	}
 	ss := &fakeStream{ctx: t.Context(), recv: []recvStep{{payload: first}}}
 
 	var (
@@ -79,9 +85,14 @@ func TestPeekInterceptorAttachesTargetAndReplaysFirstFrame(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// The Target names the method the stream carried and the namespace the
-	// Reflector read out of its first message.
-	require.Equal(t, meta.Target{FullName: "/test.v1.Echo/Ping", Namespace: "orders"}, gotTarget)
+	// The Target names the method the stream carried and what the Reflector read
+	// out of its first message.
+	require.Equal(t, meta.Target{
+		FullName:   "/test.v1.Echo/Ping",
+		Namespace:  "orders",
+		WorkflowID: "order-42",
+		TaskQueue:  "orders-q",
+	}, gotTarget)
 
 	// The frame the interceptor consumed is handed back to the handler verbatim.
 	require.NoError(t, gotErr)
@@ -293,12 +304,15 @@ func (s *fakeStream) RecvMsg(m any) error {
 	return nil
 }
 
-func (r *peekReflector) Namespace(method string, payload []byte) string {
+func (r *peekReflector) Attributes(method string, payload []byte) protoutil.Attributes {
 	r.calls++
 	r.method = method
 	r.payload = payload
 
-	return r.ns
+	attrs := r.extra
+	attrs.Namespace = r.ns
+
+	return attrs
 }
 
 func (f allowlistFunc) Allows(service string) bool { return f(service) }

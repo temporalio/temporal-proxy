@@ -4,17 +4,20 @@ import (
 	"strings"
 	"sync"
 
+	commonpb "go.temporal.io/api/common/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 type (
-	// Extractor reads the namespace from an encoded gRPC request. It resolves
-	// the concrete request message type for a full method name from the
-	// descriptor and type registries it was given, decodes the payload into it,
-	// and reads the namespace via the generated accessor. Resolved types are
-	// cached per method, so repeat calls for the same method skip the lookup.
-	// Construct one with NewExtractor; an Extractor is safe for concurrent use.
+	// Extractor reads what an encoded gRPC request addresses: its namespace,
+	// workflow ID, workflow type, and task queue. It resolves the concrete
+	// request message type for a full method name from the descriptor and type
+	// registries it was given, decodes the payload into it, and reads each value
+	// via the generated accessors. Resolved types are cached per method, so
+	// repeat calls for the same method skip the lookup. Construct one with
+	// NewExtractor; an Extractor is safe for concurrent use.
 	Extractor struct {
 		msgs  sync.Map // fullMethod -> protoreflect.MessageType, resolved methods only
 		files Files
@@ -33,12 +36,38 @@ type (
 		FindMessageByName(protoreflect.FullName) (protoreflect.MessageType, error)
 	}
 
-	// namespacer is implemented by the generated request types that carry a
-	// namespace. Requests without one (e.g. GetSystemInfo) do not implement it,
-	// so they yield an empty namespace.
-	namespacer interface {
-		GetNamespace() string
+	// Attributes is what a request addresses. A field is "" when the request does
+	// not carry it, which is the common case: most methods name only some of them.
+	Attributes struct {
+		Namespace  string
+		WorkflowID string
+		TaskQueue  string
 	}
+
+	// The interfaces below are implemented by the generated request types that
+	// carry the value, so a request without it (e.g. GetSystemInfo) implements
+	// none of them and yields an empty field. Temporal spells the workflow ID
+	// three ways: on the request itself (starts), or inside a WorkflowExecution
+	// held as workflow_execution (signals, cancels, terminates, updates) or as
+	// execution (queries, describes, history reads).
+	namespacer interface{ GetNamespace() string }
+
+	workflowIDer interface{ GetWorkflowId() string }
+
+	workflowExecutioner interface {
+		GetWorkflowExecution() *commonpb.WorkflowExecution
+	}
+
+	executioner interface {
+		GetExecution() *commonpb.WorkflowExecution
+	}
+
+	// taskQueuer and taskQueueNamer are the two shapes of a task queue: a message
+	// holding a name (most requests), or the bare name (the build ID versioning
+	// requests).
+	taskQueuer interface{ GetTaskQueue() *taskqueuepb.TaskQueue }
+
+	taskQueueNamer interface{ GetTaskQueue() string }
 )
 
 // NewExtractor returns an Extractor that resolves request types using files and
@@ -58,22 +87,51 @@ func NewExtractor(files Files, types Types) *Extractor {
 // or the empty string when the method is unknown, the request type carries no
 // namespace, or the payload cannot be decoded.
 func (e *Extractor) Namespace(fullMethod string, payload []byte) string {
+	return e.Attributes(fullMethod, payload).Namespace
+}
+
+// Attributes returns what an encoded request for fullMethod addresses, decoding
+// the payload once. Every field is empty when the method is unknown or the
+// payload cannot be decoded, and each is empty on its own when the request type
+// does not carry it.
+func (e *Extractor) Attributes(fullMethod string, payload []byte) Attributes {
 	mt := e.messageType(fullMethod)
 	if mt == nil {
-		return ""
+		return Attributes{}
 	}
 
 	msg := mt.New().Interface()
 	if err := proto.Unmarshal(payload, msg); err != nil {
-		return ""
+		return Attributes{}
 	}
 
-	ns, ok := msg.(namespacer)
-	if !ok {
-		return ""
+	return attributesOf(msg)
+}
+
+func attributesOf(msg proto.Message) Attributes {
+	var a Attributes
+
+	if m, ok := msg.(namespacer); ok {
+		a.Namespace = m.GetNamespace()
 	}
 
-	return ns.GetNamespace()
+	switch m := msg.(type) {
+	case workflowIDer:
+		a.WorkflowID = m.GetWorkflowId()
+	case workflowExecutioner:
+		a.WorkflowID = m.GetWorkflowExecution().GetWorkflowId()
+	case executioner:
+		a.WorkflowID = m.GetExecution().GetWorkflowId()
+	}
+
+	switch m := msg.(type) {
+	case taskQueuer:
+		a.TaskQueue = m.GetTaskQueue().GetName()
+	case taskQueueNamer:
+		a.TaskQueue = m.GetTaskQueue()
+	}
+
+	return a
 }
 
 // messageType returns the request message type for fullMethod, or nil when it

@@ -25,6 +25,7 @@ import (
 
 	"go.temporal.io/proxy/internal/metrics"
 	"go.temporal.io/proxy/internal/namespace"
+	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/router"
 	"go.temporal.io/proxy/internal/server"
 	"go.temporal.io/proxy/internal/services"
@@ -43,7 +44,7 @@ type (
 		md        map[string][]string
 	}
 
-	// recordingReflector captures what Namespace was called with and returns a
+	// recordingReflector captures what Attributes was called with and returns a
 	// fixed namespace. It is safe for the handler goroutine to write while the test
 	// goroutine reads via snapshot.
 	recordingReflector struct {
@@ -660,7 +661,7 @@ func (s stubDirector) Resolve(context.Context, string, string, map[string][]stri
 	return router.Target{Upstream: s.upstream, Binding: &namespace.Binding{}, Handle: router.ForwardTo(s.cc)}, nil
 }
 
-func (stubReflector) Namespace(string, []byte) string { return "" }
+func (stubReflector) Attributes(string, []byte) protoutil.Attributes { return protoutil.Attributes{} }
 
 func (stubAllowlist) Allows(string) bool { return true }
 
@@ -668,13 +669,13 @@ func (stubAllowlist) Allows(string) bool { return true }
 // a set, and the handler never enumerates.
 func (stubAllowlist) ServiceNames() []string { return nil }
 
-func (r *recordingReflector) Namespace(method string, payload []byte) string {
+func (r *recordingReflector) Attributes(method string, payload []byte) protoutil.Attributes {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls++
 	r.method = method
 	r.payload = bytes.Clone(payload)
-	return r.ns
+	return protoutil.Attributes{Namespace: r.ns}
 }
 
 func (r *recordingReflector) snapshot() (calls int, method string, payload []byte) {

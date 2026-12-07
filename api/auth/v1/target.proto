@@ -29,6 +29,17 @@ message Target {
   // http describes an HTTP request to one of the proxy's route groups. It is set
   // exactly when full_name is empty.
   HTTPTarget http = 3;
+  // workflow_id is the ID of the workflow the request names, read from the first
+  // request message like namespace. It is empty when the method names no workflow
+  // (task queue polls, namespace operations), when the request is addressed by
+  // task token or a visibility query instead, or when the proxy does not forward
+  // the method's service. Empty therefore means "unknown", not "a workflow with
+  // no ID": match a workflow-scoped rule against full_name as well.
+  string workflow_id = 4;
+  // task_queue is the name of the task queue the request names, such as the one a
+  // workflow is started on or a worker polls. It is empty when the method names
+  // none. Empty means "unknown", as for workflow_id.
+  string task_queue = 6;
 }
 
 // HTTPTarget is an HTTP request to one of the proxy's route groups, as the proxy

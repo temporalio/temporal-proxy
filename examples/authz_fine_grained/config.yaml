@@ -1,0 +1,32 @@
+# Proxy configuration for the fine-grained authorization example.
+#
+# Callers connect to the gateway in plaintext, carrying a location's key on the
+# authorization header. The proxy asks the extension server about every stream
+# it accepts and forwards only the ones it admits. The key is lifted out of the
+# stream, so it never reaches the Temporal Service.
+#
+# The proxy runs from the repository root, so paths here are relative to it.
+hostPort: 127.0.0.1:7234 # the dev server holds 7233
+
+routing:
+  default: local
+
+upstreams:
+  - name: local
+    hostPort: 127.0.0.1:7233 # temporal server start-dev
+    insecure: true # start-dev serves plaintext; the proxy dials TLS by default
+
+# The proxy opens this connection at startup, so an extension server that is not
+# running yet fails the proxy's start rather than the first request. Plaintext,
+# with no credential the proxy presents; see examples/authz for why a real
+# deployment would not do that.
+extensionServers:
+  - name: authz_fine_grained
+    hostPort: 127.0.0.1:9445
+    insecure: true
+
+auth:
+  external:
+    name: authz_fine_grained
+    credentialHeaders:
+      - authorization
