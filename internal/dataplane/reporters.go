@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/fx"
 
 	"go.temporal.io/proxy/internal/config"
@@ -88,9 +89,26 @@ func newReporters(f *metrics.Factory, c *config.Config, encryption bool) (r repo
 		Compression: proxy.NewCompressionReporter(f.ForSubsystem("compression"), reqLabels...),
 	}
 
+	reportNamespaceOverrides(f, c.Upstreams)
+
 	if encryption {
 		out.Encryption = proxy.NewReporter(f.ForSubsystem("encryption"), reqLabels...)
 	}
 
 	return out, nil
+}
+
+// reportNamespaceOverrides publishes configured overrides before any requests
+// arrive. Prefix/suffix translations are implicit and do not create series.
+func reportNamespaceOverrides(f *metrics.Factory, upstreams config.UpstreamList) {
+	overrides := f.ForSubsystem("namespace").NewGaugeVec(prometheus.GaugeOpts{
+		Name: "override_info",
+		Help: "Configured explicit namespace translations, with a constant value of 1.",
+	}, []string{"upstream", "local_namespace", "remote_namespace"})
+
+	for _, upstream := range upstreams {
+		for _, mapping := range upstream.Namespaces.Rules.Overrides {
+			overrides.WithLabelValues(upstream.Name, mapping.Local, mapping.Remote).Set(1)
+		}
+	}
 }
