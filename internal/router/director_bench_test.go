@@ -6,6 +6,7 @@ import (
 	"google.golang.org/grpc"
 
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/router"
 )
 
@@ -26,11 +27,11 @@ func BenchmarkDirector_Resolve(b *testing.B) {
 	}))
 
 	rep, _ := newTestReporter(b, "primary", "prod", "cluster-3", "system")
-	handlers := map[string]grpc.StreamHandler{
-		"primary":   func(any, grpc.ServerStream) error { return nil },
-		"prod":      func(any, grpc.ServerStream) error { return nil },
-		"cluster-3": func(any, grpc.ServerStream) error { return nil },
-		"system":    func(any, grpc.ServerStream) error { return nil },
+	handlers := map[string]router.Target{
+		"primary":   {Upstream: "primary", Binding: &namespace.Binding{}, Handle: func(any, grpc.ServerStream) error { return nil }},
+		"prod":      {Upstream: "prod", Binding: &namespace.Binding{}, Handle: func(any, grpc.ServerStream) error { return nil }},
+		"cluster-3": {Upstream: "cluster-3", Binding: &namespace.Binding{}, Handle: func(any, grpc.ServerStream) error { return nil }},
+		"system":    {Upstream: "system", Binding: &namespace.Binding{}, Handle: func(any, grpc.ServerStream) error { return nil }},
 	}
 	d := router.NewDirector(mux, handlers, rep, nil)
 

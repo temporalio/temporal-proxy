@@ -12,8 +12,10 @@ import (
 	"go.temporal.io/proxy/internal/auth/outbound"
 	"go.temporal.io/proxy/internal/cloud/translation"
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/proxy"
+	"go.temporal.io/proxy/internal/router"
 	"go.temporal.io/proxy/internal/transport/connect"
 	"go.temporal.io/proxy/internal/transport/creds"
 	"go.temporal.io/proxy/internal/version"
@@ -22,11 +24,11 @@ import (
 )
 
 type (
-	// upstreams is every configured upstream, built: the handler the gateway
-	// routes each one's streams to, by upstream name, and the connections opened
-	// before it serves.
+	// upstreams is every configured upstream, built: the router Target the
+	// gateway routes each one's streams to, by upstream name, and the connections
+	// opened before it serves.
 	upstreams struct {
-		handlers map[string]grpc.StreamHandler
+		targets map[string]router.Target
 
 		// ready holds only static upstreams' connections; a templated upstream
 		// resolves its target per request and has nothing to open yet.
@@ -68,11 +70,12 @@ func newUpstreams(p upstreamParams) (*upstreams, error) {
 		)
 	}
 
-	out := &upstreams{handlers: make(map[string]grpc.StreamHandler, len(cfg.Upstreams))}
+	out := &upstreams{targets: make(map[string]router.Target, len(cfg.Upstreams))}
 	for i := range cfg.Upstreams {
 		up := &cfg.Upstreams[i]
+		binding := cfg.Upstreams.Binding(up)
 
-		fw, ready, err := newUpstreamForwarder(&p, up)
+		fw, ready, err := newUpstreamForwarder(&p, up, &binding)
 		if err != nil {
 			return nil, err
 		}
@@ -82,8 +85,9 @@ func newUpstreams(p upstreamParams) (*upstreams, error) {
 		}
 
 		// The gateway calls this upstream's forwarder directly with the stream it
-		// accepted.
-		out.handlers[up.Name] = fw.Handle
+		// accepted, after binding the request's namespace with this upstream's
+		// rules.
+		out.targets[up.Name] = router.Target{Upstream: up.Name, Binding: &binding, Handle: fw.Handle}
 	}
 
 	p.Lifecycle.Append(fx.StartHook(func(ctx context.Context) error {
@@ -97,18 +101,21 @@ func newUpstreams(p upstreamParams) (*upstreams, error) {
 	return out, nil
 }
 
-// newUpstreamForwarder builds one upstream's forwarder. It returns the
+// newUpstreamForwarder builds one upstream's forwarder, translating names with
+// binding's wire rules. It returns the
 // forwarder, the connection to open eagerly at start (nil for a templated
 // upstream, which resolves per request and has nothing to open yet), and any
 // error.
-func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwarder, *connect.Conn, error) {
+func newUpstreamForwarder(
+	p *upstreamParams,
+	up *config.Upstream,
+	binding *namespace.Binding,
+) (*proxy.Forwarder, *connect.Conn, error) {
 	// Request-independent dial options: namespace translation and outbound
 	// credentials. Per-request credentials are added by the resolver.
-	var dialOpts []grpc.DialOption
-	rules := &up.Namespaces.Rules
-	if rules.Configured() {
-		dialOpts = append(dialOpts, proxy.TranslationDialOptions(p.Translator, rules.Remote, rules.Local)...)
-	}
+	// Translation goes on every upstream, not only translating ones, because it
+	// also sets temporal-namespace to the name the router routed.
+	dialOpts := proxy.TranslationDialOptions(p.Translator, binding.Wire)
 
 	// Cloud derives its endpoint and authorizes requests by the translated
 	// namespace, so report one that cannot work there. Remote is identity when no
@@ -119,10 +126,7 @@ func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwar
 	// something the proxy does wrong can be tied to a release. No other upstream
 	// is sent it.
 	if up.IsCloud() {
-		dialOpts = append(dialOpts, proxy.CloudNamespaceDialOptions(
-			rules.Remote,
-			p.Logger.With(tag.String("upstream", up.Name)),
-		)...)
+		dialOpts = append(dialOpts, proxy.CloudNamespaceDialOptions(p.Logger.With(tag.String("upstream", up.Name)))...)
 		dialOpts = append(dialOpts, proxy.VersionDialOptions(version.Version)...)
 	}
 
@@ -140,16 +144,11 @@ func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwar
 	// installed unconditionally rather than gated on any one codec's config.
 	// Added after translation so it is the innermost unary interceptor, encoding
 	// outbound payloads last and decoding inbound payloads first.
-	// Payloads are bound to the namespace the upstream knows, so a local rename
-	// leaves them readable and two proxies naming one namespace differently agree.
-	// An upstream with bindingLabelsFrom takes the label from the named upstream's
-	// rules instead, while its requests are still translated with its own.
-	var codecOpts []proxy.InterceptorOption
-	if labels := p.Config.Upstreams.BindingRules(up); labels.Configured() {
-		codecOpts = append(codecOpts, proxy.WithRemoteNamespace(labels.Remote))
-	}
-
-	cdc, err := p.Codecs.Interceptor(codecOpts...)
+	// Payloads are bound to the request identity's Label, the namespace the
+	// upstream knows, so a local rename leaves them readable and two proxies
+	// naming one namespace differently agree. The router derives it from this
+	// upstream's binding, which honours bindingLabelsFrom.
+	cdc, err := p.Codecs.Interceptor()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to build codec interceptor for upstream %q: %w", up.Name, err)
 	}

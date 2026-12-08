@@ -16,5 +16,5 @@ func newMux(cfg *config.Config) *router.Mux {
 // newDirector routes each stream to its upstream's forwarder, choosing the
 // upstream with mux, and records every routing decision.
 func newDirector(mux *router.Mux, ups *upstreams, rep *router.Reporter, log logger.Logger) router.Director {
-	return router.NewDirector(mux, ups.handlers, rep, log)
+	return router.NewDirector(mux, ups.targets, rep, log)
 }

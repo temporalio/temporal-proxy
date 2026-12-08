@@ -13,7 +13,6 @@ import (
 
 	"go.temporal.io/proxy/internal/cloud"
 	"go.temporal.io/proxy/internal/proxy"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/logger"
 	"go.temporal.io/proxy/pkg/logger/tag"
 )
@@ -34,19 +33,16 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 	tests := []struct {
 		name     string
 		ctx      func(*testing.T) context.Context
-		out      func(string) string
 		nilLog   bool
 		wantTags []tag.Tag
 	}{
 		{
-			name: "cloud-shaped translation is quiet",
-			ctx:  namespacedContext("orders"),
-			out:  cloudRemote,
+			name: "cloud-shaped wire name is quiet",
+			ctx:  wireContext("orders", "orders.a1b2c"),
 		},
 		{
 			name: "not cloud-shaped is reported",
-			ctx:  namespacedContext("orders"),
-			out:  badRemote,
+			ctx:  wireContext("orders", "orders."),
 			wantTags: []tag.Tag{
 				tag.String("upstream", "cloud"),
 				tag.Component("translation"),
@@ -59,9 +55,8 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 		{
 			// A Cloud upstream with no translation rules expects clients to send
 			// fully-qualified names, so a short one is wrong on its own.
-			name: "identity translation still checks the local name",
-			ctx:  namespacedContext("orders"),
-			out:  func(s string) string { return s },
+			name: "untranslated short name is reported",
+			ctx:  wireContext("orders", "orders"),
 			wantTags: []tag.Tag{
 				tag.String("upstream", "cloud"),
 				tag.Component("translation"),
@@ -72,21 +67,14 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 			},
 		},
 		{
-			name: "no namespace on the context",
+			// Namespace-less calls such as GetSystemInfo carry no identity, so there
+			// is nothing to check.
+			name: "no identity on the context",
 			ctx:  func(t *testing.T) context.Context { return t.Context() },
-			out:  badRemote,
-		},
-		{
-			// The router stamps the header even for namespace-less calls such as
-			// GetSystemInfo, so an empty value must not be translated.
-			name: "empty namespace value",
-			ctx:  namespacedContext(""),
-			out:  badRemote,
 		},
 		{
 			name:   "nil logger",
-			ctx:    namespacedContext("orders"),
-			out:    badRemote,
+			ctx:    wireContext("orders", "orders."),
 			nilLog: true,
 		},
 	}
@@ -102,7 +90,7 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 				passed = log.With(tag.String("upstream", "cloud"))
 			}
 
-			cc := clientWithOptions(t, "passthrough:///127.0.0.1:1", proxy.CloudNamespaceDialOptions(tt.out, passed))
+			cc := clientWithOptions(t, "passthrough:///127.0.0.1:1", proxy.CloudNamespaceDialOptions(passed))
 
 			ctx, cancel := context.WithCancel(tt.ctx(t))
 			cancel()
@@ -134,10 +122,10 @@ func TestCloudNamespaceDialOptionsStreamChecksOncePerOpen(t *testing.T) {
 
 	// A live stream is the only way to send more than once, so this needs a real
 	// server. It only drains, which is enough to keep SendMsg deterministic.
-	cc := clientWithOptions(t, drainingServer(t), proxy.CloudNamespaceDialOptions(badRemote, counting))
+	cc := clientWithOptions(t, drainingServer(t), proxy.CloudNamespaceDialOptions(counting))
 
 	cs, err := cc.NewStream(
-		meta.WithNamespace(t.Context(), "orders"),
+		withIdentity(t.Context(), "orders", "orders.", "orders."),
 		&grpc.StreamDesc{ClientStreams: true, ServerStreams: true},
 		"/svc/Stream",
 	)
@@ -170,10 +158,11 @@ func (c countingLogger) With(tags ...tag.Tag) logger.Logger {
 	return countingLogger{Logger: c.Logger.With(tags...), debugs: c.debugs}
 }
 
-// namespacedContext builds a context carrying ns the way the router stamps it.
-func namespacedContext(ns string) func(*testing.T) context.Context {
+// wireContext builds a context carrying the identity of local, sent upstream as
+// wire.
+func wireContext(local, wire string) func(*testing.T) context.Context {
 	return func(t *testing.T) context.Context {
-		return meta.WithNamespace(t.Context(), ns)
+		return withIdentity(t.Context(), local, wire, wire)
 	}
 }
 
@@ -214,10 +203,3 @@ func drainingServer(t *testing.T) string {
 
 	return lis.Addr().String()
 }
-
-// cloudRemote maps a local name to a well-formed Cloud namespace.
-func cloudRemote(s string) string { return s + ".a1b2c" }
-
-// badRemote maps a local name the way an unset account variable would, leaving a
-// trailing dot and no account id.
-func badRemote(s string) string { return s + "." }

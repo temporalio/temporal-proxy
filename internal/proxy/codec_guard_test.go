@@ -11,7 +11,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/proxy/internal/proxy"
-	"go.temporal.io/proxy/internal/transport/meta"
 )
 
 // TestCodecsMatchInterceptor is the guarantee behind reusing the proxy's codec
@@ -43,7 +42,7 @@ func TestCodecsMatchInterceptor(t *testing.T) {
 			return nil
 		}
 
-		ctx := meta.WithNamespace(t.Context(), ns)
+		ctx := withIdentity(t.Context(), ns, ns, ns)
 		require.NoError(t, interceptor(
 			ctx, "/m", startRequest(clone(original)...),
 			&workflowservice.StartWorkflowExecutionRequest{}, nil, invoker,
@@ -75,7 +74,7 @@ func TestCodecsMatchInterceptor(t *testing.T) {
 		require.NoError(t, err)
 
 		resp := &workflowservice.StartWorkflowExecutionRequest{}
-		ctx := meta.WithNamespace(t.Context(), ns)
+		ctx := withIdentity(t.Context(), ns, ns, ns)
 		require.NoError(t, interceptor(
 			ctx, "/m", startRequest(), resp, nil, respondWith(clone(sealed)...),
 		))
@@ -104,7 +103,7 @@ func TestCodecsMatchInterceptor(t *testing.T) {
 		codecs, err := proxy.NewCodecs(proxy.CodecOptions{DecodeLimiter: testLimiter(), ResponseLimit: testResponseLimit, Vault: &fakeVault{}, Encrypt: false, Reporter: newTestReporter(t)})
 		require.NoError(t, err)
 
-		ctx := meta.WithNamespace(t.Context(), ns)
+		ctx := withIdentity(t.Context(), ns, ns, ns)
 
 		encoded, err := codecs.Encode(ctx, ns, ns, clone(original))
 		require.NoError(t, err)

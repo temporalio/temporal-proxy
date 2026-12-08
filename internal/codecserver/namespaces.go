@@ -38,7 +38,7 @@ func NewOverrideMap(cfg *config.Config) (OverrideMap, error) {
 
 	out := OverrideMap{}
 	for i := range cfg.Upstreams {
-		rules := &cfg.Upstreams[i].Namespaces.Rules
+		rules := cfg.Upstreams.Binding(&cfg.Upstreams[i]).Wire
 		if !rules.Configured() {
 			continue
 		}

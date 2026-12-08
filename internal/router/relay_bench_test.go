@@ -14,6 +14,7 @@ import (
 
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/metrics"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/proxy"
 	"go.temporal.io/proxy/internal/router"
@@ -89,7 +90,7 @@ func benchRelayConn(b *testing.B) *grpc.ClientConn {
 
 	mux := router.MuxFor(prepared(b, config.Routing{DefaultUpstream: "primary"}))
 	rep, _ := newTestReporter(b, "primary")
-	d := router.NewDirector(mux, map[string]grpc.StreamHandler{"primary": fw.Handle}, rep, nil)
+	d := router.NewDirector(mux, map[string]router.Target{"primary": {Upstream: "primary", Binding: &namespace.Binding{}, Handle: fw.Handle}}, rep, nil)
 
 	extractor := protoutil.NewExtractor(protoregistry.GlobalFiles, protoregistry.GlobalTypes)
 	allowlist := services.NewAllowlist(services.Default())

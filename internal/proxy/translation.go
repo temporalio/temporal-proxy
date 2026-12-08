@@ -9,36 +9,51 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/rpc"
 )
 
 // temporalNamespaceHeader is the gRPC metadata key the Temporal SDK sets to the
-// target namespace of a request (for routing and authorization). The proxy
-// rewrites it local-to-remote alongside the message-body namespace so upstreams
-// that key off the header (for example Temporal Cloud) see the translated name.
+// target namespace of a request (for routing and authorization). Upstreams that
+// key off the header (for example Temporal Cloud) must see the same wire name as
+// the body, so the proxy sets it rather than trusting the client's value.
 const temporalNamespaceHeader = "temporal-namespace"
 
-// translatingClientStream wraps a ClientStream to translate sent messages local
-// to remote and received messages remote to local.
-type translatingClientStream struct {
-	grpc.ClientStream
+type (
+	// nsTranslation is one upstream's namespace translation. out and in are the
+	// rules' Remote and Local, taken once so a call does not build them again.
+	nsTranslation struct {
+		translator *protoutil.Translator
+		rules      namespace.Rules
+		out        func(string) string
+		in         func(string) string
+	}
 
-	translator *protoutil.Translator
-	out        func(string) string
-	in         func(string) string
-}
+	// translatingClientStream wraps a ClientStream to translate sent messages local
+	// to remote and received messages remote to local.
+	translatingClientStream struct {
+		grpc.ClientStream
+
+		translator *protoutil.Translator
+		out        func(string) string
+		in         func(string) string
+	}
+)
 
 // TranslationDialOptions returns the dial options that install namespace
-// translation on the outbound connection: t rewrites message bodies and typed
-// error details, out maps local names to remote on the way out (including the
-// outgoing temporal-namespace header), and in maps remote names to local on the
-// way back. Callers fold them into the dial options for the upstream
-// connection.
-func TranslationDialOptions(t *protoutil.Translator, out, in func(string) string) []grpc.DialOption {
+// translation on an upstream connection. Every upstream gets them: with a
+// request identity the outgoing temporal-namespace is set to its wire name,
+// whatever the client sent. When rules change any name, t also rewrites message
+// bodies and typed error details, local to remote on the way out and remote to
+// local on the way back, mapping the request's own wire name to its local name
+// first.
+func TranslationDialOptions(t *protoutil.Translator, rules namespace.Rules) []grpc.DialOption {
+	n := newNSTranslation(t, rules)
+
 	return []grpc.DialOption{
-		grpc.WithChainUnaryInterceptor(unaryClientInterceptor(t, out, in)),
-		grpc.WithChainStreamInterceptor(streamClientInterceptor(t, out, in)),
+		grpc.WithChainUnaryInterceptor(n.unary),
+		grpc.WithChainStreamInterceptor(n.stream),
 	}
 }
 
@@ -65,82 +80,113 @@ func (s *translatingClientStream) RecvMsg(m any) error {
 	return nil
 }
 
-// unaryClientInterceptor translates the request local to remote before the call
-// and the reply remote to local after it. On error it translates the namespace
-// names in any typed status details remote to local. out maps local to remote;
-// in maps remote to local.
-func unaryClientInterceptor(t *protoutil.Translator, out, in func(string) string) grpc.UnaryClientInterceptor {
-	return func(
-		ctx context.Context,
-		method string,
-		req, reply any,
-		cc *grpc.ClientConn,
-		invoker grpc.UnaryInvoker,
-		opts ...grpc.CallOption,
-	) error {
-		if m, ok := req.(proto.Message); ok {
-			t.Translate(m, out)
-		}
+// unary sets the namespace header, then translates the request local to remote
+// before the call and the reply, or the typed details of its error, remote to
+// local after it.
+func (n *nsTranslation) unary(
+	ctx context.Context,
+	method string,
+	req, reply any,
+	cc *grpc.ClientConn,
+	invoker grpc.UnaryInvoker,
+	opts ...grpc.CallOption,
+) error {
+	id := namespace.From(ctx)
+	ctx = n.header(ctx, id)
 
-		ctx = rewriteNamespaceHeader(ctx, out)
-
-		if err := invoker(ctx, method, req, reply, cc, opts...); err != nil {
-			return translateStatusError(t, err, in)
-		}
-
-		if m, ok := reply.(proto.Message); ok {
-			t.Translate(m, in)
-		}
-
-		return nil
+	if !n.rules.Configured() {
+		return invoker(ctx, method, req, reply, cc, opts...)
 	}
+
+	if m, ok := req.(proto.Message); ok {
+		n.translator.Translate(m, n.out)
+	}
+
+	in := n.inbound(id)
+	if err := invoker(ctx, method, req, reply, cc, opts...); err != nil {
+		return translateStatusError(n.translator, err, in)
+	}
+
+	if m, ok := reply.(proto.Message); ok {
+		n.translator.Translate(m, in)
+	}
+
+	return nil
 }
 
-// streamClientInterceptor wraps the stream so each sent message is translated
-// local to remote and each received message remote to local. out maps local to
-// remote; in maps remote to local.
-func streamClientInterceptor(t *protoutil.Translator, out, in func(string) string) grpc.StreamClientInterceptor {
-	return func(
-		ctx context.Context,
-		desc *grpc.StreamDesc,
-		cc *grpc.ClientConn,
-		method string,
-		streamer grpc.Streamer,
-		opts ...grpc.CallOption,
-	) (grpc.ClientStream, error) {
-		ctx = rewriteNamespaceHeader(ctx, out)
+// stream sets the namespace header and, when the rules change any name, wraps
+// the stream so each sent message is translated local to remote and each
+// received message remote to local.
+func (n *nsTranslation) stream(
+	ctx context.Context,
+	desc *grpc.StreamDesc,
+	cc *grpc.ClientConn,
+	method string,
+	streamer grpc.Streamer,
+	opts ...grpc.CallOption,
+) (grpc.ClientStream, error) {
+	id := namespace.From(ctx)
+	ctx = n.header(ctx, id)
 
-		cs, err := streamer(ctx, desc, cc, method, opts...)
-		if err != nil {
-			return nil, translateStatusError(t, err, in)
-		}
-
-		return &translatingClientStream{ClientStream: cs, translator: t, out: out, in: in}, nil
+	if !n.rules.Configured() {
+		return streamer(ctx, desc, cc, method, opts...)
 	}
+
+	in := n.inbound(id)
+	cs, err := streamer(ctx, desc, cc, method, opts...)
+	if err != nil {
+		return nil, translateStatusError(n.translator, err, in)
+	}
+
+	return &translatingClientStream{ClientStream: cs, translator: n.translator, out: n.out, in: in}, nil
 }
 
-// rewriteNamespaceHeader returns ctx with any outgoing temporalNamespaceHeader
-// values mapped through fn (local to remote). It is a no-op when the header is
-// absent, so upstreams the SDK never stamps it on are unaffected.
-func rewriteNamespaceHeader(ctx context.Context, fn func(string) string) context.Context {
-	md, ok := metadata.FromOutgoingContext(ctx)
-	if !ok {
-		return ctx
-	}
-
+// header returns ctx with the outgoing temporal-namespace set to id's wire name,
+// replacing any value the client sent, so the upstream authorizes the namespace
+// the router routed. Without an identity any client values are mapped through
+// the rules instead. The metadata is copied only when it changes.
+func (n *nsTranslation) header(ctx context.Context, id *namespace.Identity) context.Context {
+	md, _ := metadata.FromOutgoingContext(ctx)
 	vals := md.Get(temporalNamespaceHeader)
-	if len(vals) == 0 {
+
+	if id != nil {
+		if len(vals) == 1 && vals[0] == id.Wire {
+			return ctx
+		}
+
+		return rpc.WithOutgoing(ctx, func(out metadata.MD) { out.Set(temporalNamespaceHeader, id.Wire) })
+	}
+
+	if len(vals) == 0 || !n.rules.Configured() {
 		return ctx
 	}
 
 	return rpc.WithOutgoing(ctx, func(out metadata.MD) {
 		mapped := make([]string, len(vals))
 		for i, v := range vals {
-			mapped[i] = fn(v)
+			mapped[i] = n.out(v)
 		}
 
 		out.Set(temporalNamespaceHeader, mapped...)
 	})
+}
+
+// inbound returns the remote to local mapping for one call. With an identity,
+// the request's own wire name maps to its local name before the rules are
+// consulted: an override can claim the same wire name for another local, and
+// only the request knows which one it meant.
+func (n *nsTranslation) inbound(id *namespace.Identity) func(string) string {
+	if id == nil {
+		return n.in
+	}
+
+	return func(remote string) string {
+		if remote == id.Wire {
+			return id.Local
+		}
+
+		return n.in(remote)
+	}
 }
 
 // translateStatusError rewrites namespace names carried in the typed status
@@ -194,4 +240,9 @@ func translateStatusError(t *protoutil.Translator, err error, fn func(string) st
 	}
 
 	return status.FromProto(pb).Err()
+}
+
+// newNSTranslation returns the translation for rules, rewriting bodies with t.
+func newNSTranslation(t *protoutil.Translator, rules namespace.Rules) *nsTranslation {
+	return &nsTranslation{translator: t, rules: rules, out: rules.Remote, in: rules.Local}
 }

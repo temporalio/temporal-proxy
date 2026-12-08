@@ -12,7 +12,7 @@
 //   - Handler returns a [google.golang.org/grpc.StreamHandler] for use as a
 //     [google.golang.org/grpc.UnknownServiceHandler]. It asks a Director for
 //     the upstream and hands the stream to that upstream's handler, with the
-//     resolved namespace as outgoing metadata.
+//     request's namespace identity on its context.
 //
 // Together they let the server route any method it does not handle locally,
 // selecting the upstream per request from the routing table MuxFor builds.

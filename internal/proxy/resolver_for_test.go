@@ -11,7 +11,6 @@ import (
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/proxy"
 	"go.temporal.io/proxy/internal/transport/connect"
-	"go.temporal.io/proxy/internal/transport/meta"
 )
 
 func TestResolverForStatic(t *testing.T) {
@@ -98,7 +97,8 @@ func TestResolverForTemplatedHostDoesNotPinAConnectionPerNamespace(t *testing.T)
 
 	keys := make([]string, 0, distinct)
 	for i := range distinct {
-		ctx, cancel := context.WithCancel(meta.WithNamespace(t.Context(), "ns-"+strconv.Itoa(i)))
+		ns := "ns-" + strconv.Itoa(i)
+		ctx, cancel := context.WithCancel(withIdentity(t.Context(), ns, ns, ns))
 		cancel()
 
 		_ = conn.Invoke(ctx, "/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo", nil, nil)

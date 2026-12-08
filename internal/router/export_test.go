@@ -8,13 +8,12 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"go.temporal.io/proxy/internal/rpc"
-	"go.temporal.io/proxy/internal/transport/meta"
 )
 
 // ForwardTo returns a handler that forwards a routed stream over cc using the
 // same full method name: it replays the first frame, pumps raw frames in both
 // directions, and propagates header, trailer, and status verbatim. The caller's
-// metadata goes with it, with the routed namespace laid over it.
+// metadata goes with it.
 //
 // Test only: production routes each upstream to its forwarder in process. The
 // handler tests use this to drive Handler against a plain upstream server.
@@ -30,7 +29,6 @@ func ForwardTo(cc grpc.ClientConnInterface) grpc.StreamHandler {
 		if inMD, ok := metadata.FromIncomingContext(ctx); ok {
 			outCtx = metadata.NewOutgoingContext(ctx, inMD.Copy())
 		}
-		outCtx = meta.WithNamespace(outCtx, meta.NamespaceFrom(ctx))
 
 		// Collect the first client frame so it can be replayed upstream. The peek
 		// interceptor already took it off the wire and reported any failure reading

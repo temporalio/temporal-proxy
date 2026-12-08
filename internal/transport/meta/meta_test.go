@@ -9,40 +9,6 @@ import (
 	"go.temporal.io/proxy/internal/transport/meta"
 )
 
-func TestWithNamespaceRoundTrips(t *testing.T) {
-	t.Parallel()
-
-	ctx := meta.WithNamespace(t.Context(), "orders")
-	require.Equal(t, "orders", meta.NamespaceFrom(ctx))
-}
-
-func TestWithNamespaceOverwritesExisting(t *testing.T) {
-	t.Parallel()
-
-	// A spoofed value already present in outgoing metadata is replaced.
-	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(meta.NamespaceHeader, "spoofed"))
-	ctx = meta.WithNamespace(ctx, "orders")
-
-	md, _ := metadata.FromOutgoingContext(ctx)
-	require.Equal(t, []string{"orders"}, md.Get(meta.NamespaceHeader))
-}
-
-func TestNamespaceFromReturnsLastValue(t *testing.T) {
-	t.Parallel()
-
-	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(
-		meta.NamespaceHeader, "old",
-		meta.NamespaceHeader, "new",
-	))
-	require.Equal(t, "new", meta.NamespaceFrom(ctx))
-}
-
-func TestNamespaceFromAbsentIsEmpty(t *testing.T) {
-	t.Parallel()
-
-	require.Equal(t, "", meta.NamespaceFrom(t.Context()))
-}
-
 func TestWithTargetRoundTrips(t *testing.T) {
 	t.Parallel()
 
@@ -63,7 +29,7 @@ func TestTargetFromIgnoresMetadata(t *testing.T) {
 
 	// A caller cannot forge a Target by sending metadata: it is carried as a
 	// context value the gateway sets, and authentication decides on it.
-	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(meta.NamespaceHeader, "spoofed"))
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("x-temporal-proxy-namespace", "spoofed"))
 	require.Equal(t, meta.Target{}, meta.TargetFrom(ctx))
 }
 
@@ -91,10 +57,11 @@ func TestWithVersionReplacesAClientSuppliedValue(t *testing.T) {
 func TestWithVersionKeepsOtherMetadata(t *testing.T) {
 	t.Parallel()
 
-	ctx := meta.WithNamespace(t.Context(), "orders")
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-custom", "orders")
 	ctx = meta.WithVersion(ctx, "1.4.2")
 
-	require.Equal(t, "orders", meta.NamespaceFrom(ctx))
+	md, _ := metadata.FromOutgoingContext(ctx)
+	require.Equal(t, []string{"orders"}, md.Get("x-custom"))
 }
 
 func TestHTTPGroups(t *testing.T) {

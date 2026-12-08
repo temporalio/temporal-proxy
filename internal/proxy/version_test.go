@@ -92,7 +92,7 @@ func TestVersionDialOptionsLeavesOtherMetadataAlone(t *testing.T) {
 	cc := clientWithOptions(t, addr, proxy.VersionDialOptions("1.4.2"))
 
 	err := cc.Invoke(
-		meta.WithNamespace(t.Context(), "orders"),
+		metadata.AppendToOutgoingContext(t.Context(), "x-custom", "orders"),
 		"/svc/Method",
 		&workflowservice.StartWorkflowExecutionRequest{},
 		&workflowservice.StartWorkflowExecutionResponse{},
@@ -100,7 +100,7 @@ func TestVersionDialOptionsLeavesOtherMetadataAlone(t *testing.T) {
 	require.NoError(t, err)
 
 	md := <-got
-	require.Equal(t, []string{"orders"}, md.Get(meta.NamespaceHeader))
+	require.Equal(t, []string{"orders"}, md.Get("x-custom"))
 	require.Equal(t, []string{"1.4.2"}, md.Get(meta.VersionHeader))
 }
 

@@ -19,7 +19,6 @@ import (
 
 	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/services"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/testutil"
 )
 
@@ -49,11 +48,11 @@ func TestForwardContextCarriesIncomingMetadataOutbound(t *testing.T) {
 	t.Parallel()
 
 	// Guard: incoming metadata must reach the outbound call. Templated upstream
-	// resolution reads the router-stamped namespace from the outgoing context and
-	// namespace translation rewrites the temporal-namespace header, so dropping
-	// incoming metadata here silently breaks both.
+	// resolution reads request metadata from the outgoing context and namespace
+	// translation rewrites the temporal-namespace header, so dropping incoming
+	// metadata here silently breaks both.
 	in := metadata.Pairs(
-		meta.NamespaceHeader, "orders",
+		"x-custom", "orders",
 		temporalNamespaceHeader, "orders",
 		"authorization", "Bearer k3y",
 		"user-agent", "grpc-go/1.0",
@@ -63,7 +62,7 @@ func TestForwardContextCarriesIncomingMetadataOutbound(t *testing.T) {
 
 	out, ok := metadata.FromOutgoingContext(forwardContext(metadata.NewIncomingContext(t.Context(), in)))
 	require.True(t, ok, "expected forwardContext to install outgoing metadata")
-	require.Equal(t, []string{"orders"}, out.Get(meta.NamespaceHeader))
+	require.Equal(t, []string{"orders"}, out.Get("x-custom"))
 	require.Equal(t, []string{"orders"}, out.Get(temporalNamespaceHeader))
 	require.Equal(t, []string{"Bearer k3y"}, out.Get("authorization"))
 

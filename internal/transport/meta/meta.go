@@ -1,7 +1,7 @@
 // Package meta defines the internal contract for what the gateway learns about a
 // request once and every later stage reads: the [Target] and the loopback mark on
-// the context, and the namespace stamped on outgoing metadata for the forwarder's
-// resolver and client interceptors. It depends on no other internal packages.
+// the context, and the proxy version stamped on outgoing metadata for Temporal
+// Cloud. It depends on no other internal packages.
 package meta
 
 import (
@@ -11,16 +11,9 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-const (
-	// NamespaceHeader is the outgoing metadata key that carries the local (pre-
-	// translation) namespace from the router to the forwarder's resolver and
-	// client interceptors.
-	NamespaceHeader = "x-temporal-proxy-namespace"
-
-	// VersionHeader is the outgoing metadata key that carries the proxy's own
-	// build version to the upstream. Only a Temporal Cloud upstream is sent one.
-	VersionHeader = "x-temporal-proxy-version"
-)
+// VersionHeader is the outgoing metadata key that carries the proxy's own build
+// version to the upstream. Only a Temporal Cloud upstream is sent one.
+const VersionHeader = "x-temporal-proxy-version"
 
 const (
 	// HTTPGroupUnspecified is no route group. It is the zero value so a target
@@ -101,36 +94,12 @@ func HTTPGroups() []HTTPGroup {
 	return []HTTPGroup{HTTPGroupCodecServer, HTTPGroupPProf}
 }
 
-// WithNamespace returns ctx with namespace set on its outgoing gRPC metadata,
-// replacing any value already present for NamespaceHeader (so a client cannot
-// influence routing by sending the header itself).
-func WithNamespace(ctx context.Context, namespace string) context.Context {
-	return withHeader(ctx, NamespaceHeader, namespace)
-}
-
 // WithVersion returns ctx with version set on its outgoing gRPC metadata for
-// VersionHeader. Like WithNamespace it replaces any value already there: the
-// forwarder relays the caller's own metadata onward, so a client sending the
-// header itself would otherwise reach the upstream alongside the real version.
+// VersionHeader, replacing any value already there: the forwarder relays the
+// caller's own metadata onward, so a client sending the header itself would
+// otherwise reach the upstream alongside the real version.
 func WithVersion(ctx context.Context, version string) context.Context {
 	return withHeader(ctx, VersionHeader, version)
-}
-
-// NamespaceFrom returns the namespace carried on ctx's outgoing metadata, or ""
-// when absent. When multiple values are present the last (most recently added)
-// wins.
-func NamespaceFrom(ctx context.Context) string {
-	md, ok := metadata.FromOutgoingContext(ctx)
-	if !ok {
-		return ""
-	}
-
-	vals := md.Get(NamespaceHeader)
-	if len(vals) == 0 {
-		return ""
-	}
-
-	return vals[len(vals)-1]
 }
 
 // String returns the group's name as it appears in logs.

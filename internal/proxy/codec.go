@@ -18,7 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/proxy/internal/config"
-	"go.temporal.io/proxy/internal/transport/meta"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/pkg/codec"
 )
 
@@ -95,13 +95,6 @@ type (
 		encrypt         bool
 		encodeFailures  bool
 		restoreFailures bool
-	}
-
-	// InterceptorOption configures one [Codecs.Interceptor].
-	InterceptorOption func(*interceptorOptions)
-
-	interceptorOptions struct {
-		remote func(string) string
 	}
 
 	// scope is what a codec knows about the request its payloads belong to: the
@@ -241,22 +234,13 @@ func NewCodecs(opts CodecOptions) (*Codecs, error) {
 
 // CodecInterceptor returns the unary client interceptor for the codecs opts
 // select. It is [NewCodecs] followed by [Codecs.Interceptor].
-func CodecInterceptor(opts CodecOptions, iopts ...InterceptorOption) (grpc.UnaryClientInterceptor, error) {
+func CodecInterceptor(opts CodecOptions) (grpc.UnaryClientInterceptor, error) {
 	c, err := NewCodecs(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	return c.Interceptor(iopts...)
-}
-
-// WithRemoteNamespace sets how the interceptor maps a request's local namespace
-// to the name payloads are bound to, usually the one its upstream knows. Sealed
-// payloads are bound to that name and opened payloads must be bound to it. It
-// only sets the label; the request's namespace is translated elsewhere. Without
-// it the two names are the same.
-func WithRemoteNamespace(remote func(string) string) InterceptorOption {
-	return func(o *interceptorOptions) { o.remote = remote }
+	return c.Interceptor()
 }
 
 // Interceptor returns a unary client interceptor that encodes outbound requests
@@ -264,10 +248,10 @@ func WithRemoteNamespace(remote func(string) string) InterceptorOption {
 // skipped entirely, rather than walked for nothing, when no codec encodes.
 //
 // Search attributes are never encoded, so they stay queryable upstream. The
-// namespace a codec is given is the one the request carries, read via
-// [meta.NamespaceFrom]; payloads are bound to its remote name (see
-// [WithRemoteNamespace]), and opened payloads must be bound to it unless they
-// sit under a Nexus field that crosses namespaces by design (see [crossingOf]).
+// namespace a codec is given is the request's [namespace.Identity]: its Local
+// name selects the key policy, sealed payloads are bound to its Label, and
+// opened payloads must be bound to it unless they sit under a Nexus field that
+// crosses namespaces by design (see [crossingOf]).
 //
 // Failures are handled outside the payload codecs. With failure encoding on, they
 // are encoded first, so the payload holding their attributes is sealed like any
@@ -277,16 +261,11 @@ func WithRemoteNamespace(remote func(string) string) InterceptorOption {
 // out, so a client sending a failure back does not send it in plaintext. While
 // encrypting, Nexus failures in the deprecated format get the same treatment
 // (see [legacyNexusFailures]).
-func (c *Codecs) Interceptor(opts ...InterceptorOption) (grpc.UnaryClientInterceptor, error) {
-	var io interceptorOptions
-	for _, opt := range opts {
-		opt(&io)
-	}
-
-	outbound := visitPayloads(c.outbound, nil, c.outboundLimit, codec.Chain.Encode, io.remote)
+func (c *Codecs) Interceptor() (grpc.UnaryClientInterceptor, error) {
+	outbound := visitPayloads(c.outbound, nil, c.outboundLimit, codec.Chain.Encode)
 
 	payloads, err := proxy.NewPayloadVisitorInterceptor(proxy.PayloadVisitorInterceptorOptions{
-		Inbound:  visitPayloads(c.inbound, c.inboundSkip, c.inboundLimit, codec.Chain.Decode, io.remote),
+		Inbound:  visitPayloads(c.inbound, c.inboundSkip, c.inboundLimit, codec.Chain.Decode),
 		Outbound: outbound,
 	})
 	if err != nil {
@@ -295,7 +274,7 @@ func (c *Codecs) Interceptor(opts ...InterceptorOption) (grpc.UnaryClientInterce
 
 	if c.inboundLimit > 1 {
 		sequential, err := proxy.NewPayloadVisitorInterceptor(proxy.PayloadVisitorInterceptorOptions{
-			Inbound:  visitPayloads(c.inbound, c.inboundSkip, 1, codec.Chain.Decode, io.remote),
+			Inbound:  visitPayloads(c.inbound, c.inboundSkip, 1, codec.Chain.Decode),
 			Outbound: outbound,
 		})
 		if err != nil {
@@ -464,14 +443,12 @@ func forMethods(methods []string, matched, other grpc.UnaryClientInterceptor) gr
 
 // visitPayloads returns the options that apply opts with fn per request, at
 // most limit visits at a time, or nil when opts is empty so that direction is
-// left alone. skip is passed to [apply], and remote maps the request's local
-// namespace to its upstream's; either may be nil.
+// left alone. skip is passed to [apply] and may be nil.
 func visitPayloads(
 	opts []codecOpt,
 	skip func([]*common.Payload) bool,
 	limit int,
 	fn func(codec.Chain, []*common.Payload) ([]*common.Payload, error),
-	remote func(string) string,
 ) *proxy.VisitPayloadsOptions {
 	if len(opts) == 0 {
 		return nil
@@ -482,22 +459,14 @@ func visitPayloads(
 		SkipSearchAttributes: true,
 		ContextHook:          markCrossing,
 		Visitor: func(ctx *proxy.VisitPayloadsContext, payloads []*common.Payload) ([]*common.Payload, error) {
-			ns := meta.NamespaceFrom(ctx)
-			s := scope{ns: ns, label: remoteName(remote, ns), check: !crosses(ctx, payloads)}
+			s := scope{check: !crosses(ctx, payloads)}
+			if id := namespace.From(ctx); id != nil {
+				s.ns, s.label = id.Local, id.Label
+			}
 
 			return apply(ctx, s, opts, skip, fn, payloads)
 		},
 	}
-}
-
-// remoteName maps ns through remote. An absent namespace stays absent rather
-// than becoming whatever prefix or suffix a translation rule adds.
-func remoteName(remote func(string) string, ns string) string {
-	if remote == nil || ns == "" {
-		return ns
-	}
-
-	return remote(ns)
 }
 
 // markCrossing records in ctx which payloads beneath m cross namespaces. A
