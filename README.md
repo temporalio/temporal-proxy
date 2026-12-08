@@ -242,9 +242,10 @@ looking at it as ciphertext the UI has not decoded yet (`binary/encrypted`), not
 ### Using it from the CLI
 
 The codec server compares every payload it opens with the Namespace the request names, and under `strict` it requires
-one on both routes. Name the Namespace as the Temporal Service knows it (for Temporal Cloud, `orders.acct`), not the
-local name a Worker uses through the gateway: that is the name payloads are labeled with, and the codec server maps it
-to the local name itself to pick keys. The Temporal CLI sends it for you, so either endpoint form works:
+one on both routes. Name the Namespace either as the Temporal Service knows it (for Temporal Cloud, `orders.acct`) or
+by the local name a Worker uses through the gateway (`orders`); the codec server resolves both to the same Namespace
+(see [How the codec server reads a Namespace name](#how-the-codec-server-reads-a-namespace-name)). The Temporal CLI
+sends it for you, so either endpoint form works:
 
 ```sh
 # The CLI sends X-Namespace from --namespace (or your profile) on every codec request
@@ -259,6 +260,32 @@ temporal workflow show --namespace orders.acct --workflow-id wf-1 \
 Add `--codec-auth "Bearer $TOKEN"` when the codec server requires a token. A client that sends neither the header nor
 the path segment can add the header explicitly, for example with the CLI's `--codec-header X-Namespace=orders.acct`.
 This was verified against Temporal CLI 1.9.1.
+
+### How the codec server reads a Namespace name
+
+A request names its Namespace as a bare string, with nothing saying whether it is the local name, the name an upstream
+knows, or the name payloads were labeled with under `bindingLabelsFrom`. The codec server resolves it the way the
+gateway would route a request for that Namespace: it tries the name as each upstream's translated name, keeps only the
+readings whose local Namespace actually routes to that upstream, and then picks keys by the local name and compares
+labels with the name the gateway labeled payloads with. It treats the string as a local Namespace name in its own right
+only when a routing rule names exactly that Namespace (not a glob such as `prod-*`), or when no other reading exists. A
+name no upstream claims is used as it is.
+
+A name that could still mean two different Namespaces is refused. For a Namespace with an `encryption.overrides`
+entry, the check runs at startup over every name a caller could send for it, so the proxy will not start with the codec
+server enabled while any of these hold:
+
+- A routing rule names a Namespace literally, such as `orders.acct`, that is also the translated name of another
+  Namespace the gateway routes.
+- An upstream's `namespaces.rules.overrides` entry translates one Namespace to the name its prefix or suffix makes of
+  another, such as `a` to `x.acct` on an upstream with suffix `.acct`, so `x.acct` could mean either.
+- A routing rule that matches on metadata could send a Namespace to a different upstream than a request without that
+  metadata reaches, and the two upstreams label that Namespace differently, for example during a migration without
+  `bindingLabelsFrom`.
+
+Any other ambiguous name is answered with a 400 once the caller has authenticated. An authenticator, including an
+extension server, sees the resolved local Namespace name, the same one a gRPC call for that Namespace carries, rather
+than the string the caller sent.
 
 Under `strict`, a request naming no Namespace answers 400 saying so, and `/decode` refuses a payload labeled for a
 different Namespace with the same 400 as any other failure. That includes the results of Nexus operations handled in
@@ -407,9 +434,9 @@ Turning the setting on, or changing it, changes the label for every Namespace ro
 changing a translation rule would. On a deployment that already labels, switch to `permissive` first and watch
 `vault_namespace_mismatches_total` as described above.
 
-The codec server has no upstream to consult: it compares payloads with the Namespace the request names. A Web UI or CLI
-pointed at the on-premises Temporal Service names `ns1`, so under `strict` it cannot open payloads labeled `ns1.acct`
-until it is pointed at Cloud. Use `permissive` during the migration if that view needs to decode.
+The codec server follows the same setting: it resolves the name a request sends to the label the gateway uses, so a
+Web UI or CLI pointed at the on-premises Temporal Service, which names `ns1`, opens payloads labeled `ns1.acct` under
+`strict`, as does one pointed at Cloud, which names `ns1.acct`.
 
 ## Profiling
 

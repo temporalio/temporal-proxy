@@ -19,9 +19,8 @@
 // known path used with any method but POST answers 405 with an Allow header;
 // an unknown path answers 404.
 //
-// The namespace a request names is the one the Temporal Service knows. It is
-// mapped to the local name to pick a key policy, and payloads are bound to it:
-// /encode labels with it and /decode compares labels with it, under the same
+// The namespace a request names is resolved as described below. /encode labels
+// payloads with the result and /decode compares labels with it, under the same
 // binding mode as the gRPC path. Under a strict binding both routes require it.
 //
 // Requests and responses are protojson-encoded temporal.api.common.v1.Payloads
@@ -45,19 +44,21 @@
 //
 // # Namespace Resolution
 //
-// The callers above name namespaces the way the upstream does, while the seal
-// path keys its key policy on the pre-translation local name. [OverrideMap]
-// closes that gap, mapping remote names forward through each upstream's own
-// translation rules. A name it does not hold passes through unchanged, because
-// the vault already falls back to the default key policy for a namespace it
-// holds no key for.
+// A caller sends a bare namespace string with nothing saying which name it is.
+// The Cloud UI sends the name the upstream knows, the CLI may send the local
+// name, and a UI attached to the source of an upstream's bindingLabelsFrom
+// sends that source's name. The handler resolves it with a
+// [go.temporal.io/proxy/internal/namespace.Index] built from every upstream's
+// namespace binding and the gateway's own routing, so it reaches the identity
+// the gRPC path would have used. The key policy comes from the local name, and
+// payloads are bound to the label.
 //
-// Resolution is a heuristic rather than a proof. The codec server protocol
-// carries a bare namespace string with no indication of which name space it
-// belongs to, so any implementation must either guess or be told. It can be
-// wrong only where a local namespace name collides with a different
-// namespace's translated remote name, it affects /encode alone, and the cost
-// is the wrong key policy rather than unreadable data.
+// A name is read as a wire or label name first, and as a local name in its own
+// right only when a routing rule names it or no other reading exists. A name
+// that could still mean two namespaces is refused: at startup for every name a
+// caller could send for an encryption override, and with a 400 after
+// authentication otherwise. A name no upstream claims resolves to itself, since
+// nothing the gateway sealed can carry it.
 //
 // # Security
 //
@@ -80,5 +81,5 @@
 // # Thread Safety
 //
 // [Handler] and the http.Handler it returns are safe for concurrent use, as
-// are [Reporter] and [OverrideMap].
+// is [Reporter].
 package codecserver

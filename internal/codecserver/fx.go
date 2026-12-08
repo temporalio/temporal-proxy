@@ -1,6 +1,10 @@
 package codecserver
 
 import (
+	"fmt"
+	"maps"
+	"slices"
+
 	"go.uber.org/fx"
 
 	"go.temporal.io/proxy/internal/api"
@@ -8,7 +12,9 @@ import (
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/httpserver"
 	"go.temporal.io/proxy/internal/metrics"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/proxy"
+	"go.temporal.io/proxy/internal/router"
 	"go.temporal.io/proxy/pkg/logger"
 	"go.temporal.io/proxy/pkg/logger/tag"
 )
@@ -20,7 +26,8 @@ var Module = fx.Provide(httpserver.AsRoutes(newFromParams))
 
 // Params collects the fx-provided dependencies the codec server needs. Every
 // field is required. Conns is used only to resolve an extension-server
-// authenticator and may be empty otherwise.
+// authenticator and may be empty otherwise. Mux is the gateway's own router,
+// so a namespace resolves to the upstream a request for it would reach.
 type Params struct {
 	fx.In
 
@@ -28,6 +35,7 @@ type Params struct {
 	Codecs  *proxy.Codecs
 	Metrics *metrics.Factory
 	Conns   api.Connections
+	Mux     *router.Mux
 	Logger  logger.Logger
 }
 
@@ -37,8 +45,9 @@ type Params struct {
 // authentication, which config only permits on a loopback bind, and no
 // encryption keys, which makes both routes identity transforms. Under a strict
 // namespace binding both routes require the request to name a namespace.
-// Returns an error when the namespace override mapping is ambiguous or when the
-// authenticator cannot be built.
+// Returns an error when a name a caller could send for an encryption override
+// resolves to more than one namespace, or when the authenticator cannot be
+// built.
 func newFromParams(p Params) ([]httpserver.Route, error) {
 	cfg := &p.Config.HTTP.CodecServer
 	if !cfg.Enabled {
@@ -47,9 +56,14 @@ func newFromParams(p Params) ([]httpserver.Route, error) {
 
 	log := p.Logger.With(tag.Component("codecserver"))
 
-	overrides, err := NewOverrideMap(p.Config)
+	bindings := make([]namespace.Binding, len(p.Config.Upstreams))
+	for i := range p.Config.Upstreams {
+		bindings[i] = p.Config.Upstreams.Binding(&p.Config.Upstreams[i])
+	}
+
+	index, err := namespace.NewIndex(bindings, p.Mux.Serves, policyNamespaces(p.Config))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("codec server: %w", err)
 	}
 
 	strict := p.Config.Encryption.NamespaceBinding == config.NamespaceBindingStrict
@@ -87,10 +101,18 @@ func newFromParams(p Params) ([]httpserver.Route, error) {
 
 	handler := Handler(
 		p.Codecs,
-		overrides,
+		index,
 		NewReporter(p.Metrics.ForSubsystem("codec_server")),
 		opts...,
 	)
 
 	return []httpserver.Route{{Pattern: "/", Handler: handler}}, nil
+}
+
+// policyNamespaces returns every namespace carrying a per-namespace codec
+// policy, sorted so an error names the same key on every run. Encryption is the
+// only such policy today; a second one is added here rather than at the call
+// site.
+func policyNamespaces(cfg *config.Config) []string {
+	return slices.Sorted(maps.Keys(cfg.Encryption.Overrides))
 }

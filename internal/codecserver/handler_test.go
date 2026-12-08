@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 	"go.temporal.io/proxy/internal/codecserver"
 	"go.temporal.io/proxy/internal/metrics"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/logger"
 	"go.temporal.io/proxy/pkg/logger/tag"
@@ -30,7 +32,7 @@ type (
 	// test can tell an encode from a decode without any real codec.
 	fakeCodecs struct {
 		namespaces []string
-		remotes    []string // remote names it was handed, in call order
+		labels     []string // labels it was handed, in call order
 		err        error
 		events     []string // budget opens and releases, decodes, and writes, in order
 	}
@@ -42,9 +44,12 @@ type (
 		codecs *fakeCodecs
 	}
 
-	// fakeNamespaces maps one name and passes everything else through, mirroring
-	// OverrideMap without depending on config.
-	fakeNamespaces map[string]string
+	// fakeResolver resolves the names it holds and passes everything else
+	// through as its own identity, as an Index does for a name no upstream claims.
+	fakeResolver map[string]namespace.Identity
+
+	// ambiguousResolver fails every name as ambiguous.
+	ambiguousResolver struct{}
 
 	// fakeAuth rejects when err is set, records the target it saw, and reports
 	// secure as the headers it consumes.
@@ -55,9 +60,9 @@ type (
 	}
 )
 
-func (f *fakeCodecs) Decode(_ context.Context, ns, remote string, ps []*common.Payload) ([]*common.Payload, error) {
+func (f *fakeCodecs) Decode(_ context.Context, ns, label string, ps []*common.Payload) ([]*common.Payload, error) {
 	f.events = append(f.events, "decode")
-	return f.mark(ns, remote, ps, "decoded:")
+	return f.mark(ns, label, ps, "decoded:")
 }
 
 func (f *fakeCodecs) OpenDecode(ctx context.Context) (context.Context, func()) {
@@ -65,14 +70,14 @@ func (f *fakeCodecs) OpenDecode(ctx context.Context) (context.Context, func()) {
 	return ctx, func() { f.events = append(f.events, "release") }
 }
 
-func (f *fakeCodecs) Encode(_ context.Context, ns, remote string, ps []*common.Payload) ([]*common.Payload, error) {
+func (f *fakeCodecs) Encode(_ context.Context, ns, label string, ps []*common.Payload) ([]*common.Payload, error) {
 	f.events = append(f.events, "encode")
-	return f.mark(ns, remote, ps, "encoded:")
+	return f.mark(ns, label, ps, "encoded:")
 }
 
-func (f *fakeCodecs) mark(ns, remote string, ps []*common.Payload, prefix string) ([]*common.Payload, error) {
+func (f *fakeCodecs) mark(ns, label string, ps []*common.Payload, prefix string) ([]*common.Payload, error) {
 	f.namespaces = append(f.namespaces, ns)
-	f.remotes = append(f.remotes, remote)
+	f.labels = append(f.labels, label)
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -90,12 +95,16 @@ func (w *eventWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-func (f fakeNamespaces) Local(remote string) string {
-	if local, ok := f[remote]; ok {
-		return local
+func (f fakeResolver) Resolve(sent string) (namespace.Identity, error) {
+	if id, ok := f[sent]; ok {
+		return id, nil
 	}
 
-	return remote
+	return namespace.Identity{Local: sent, Wire: sent, Label: sent}, nil
+}
+
+func (ambiguousResolver) Resolve(sent string) (namespace.Identity, error) {
+	return namespace.Identity{}, fmt.Errorf("%w: %q", namespace.ErrAmbiguous, sent)
 }
 
 func (f *fakeAuth) Authenticate(_ context.Context, target meta.Target, _ metadata.MD) error {
@@ -254,7 +263,7 @@ func TestHandlerRoutes(t *testing.T) {
 			codecs := &fakeCodecs{}
 			h := codecserver.Handler(
 				codecs,
-				fakeNamespaces{"payments.a8x72": "payments"},
+				fakeResolver{"payments.a8x72": {Local: "payments", Wire: "payments.a8x72", Label: "payments.a8x72"}},
 				testReporter(t),
 			)
 
@@ -274,27 +283,29 @@ func TestHandlerRoutes(t *testing.T) {
 	}
 }
 
-// TestHandlerPassesTheSentAndLocalNames pins that the codecs get both names: the
-// local one for the key policy and the one the caller sent for the binding.
-// Passing the local name as remote fails the translated rows; letting the header
-// win over the path fails the disagreeing row.
-func TestHandlerPassesTheSentAndLocalNames(t *testing.T) {
+// TestHandlerPassesTheLocalNameAndLabel pins that the codecs get the resolved
+// identity's local name for the key policy and its label for the binding.
+// Passing the local name as the label fails the translated rows; passing the
+// sent name fails the "label differs from sent" row; letting the header win
+// over the path fails the disagreeing row.
+func TestHandlerPassesTheLocalNameAndLabel(t *testing.T) {
 	t.Parallel()
 
 	raw, err := protojson.Marshal(&common.Payloads{Payloads: []*common.Payload{{Data: []byte("x")}}})
 	require.NoError(t, err)
 
 	tests := []struct {
-		name       string
-		path       string
-		header     string
-		wantLocal  string
-		wantRemote string
+		name      string
+		path      string
+		header    string
+		wantLocal string
+		wantLabel string
 	}{
-		{name: "path, translated", path: "/orders.acct/decode", wantLocal: "orders", wantRemote: "orders.acct"},
-		{name: "header, translated", path: "/encode", header: "orders.acct", wantLocal: "orders", wantRemote: "orders.acct"},
-		{name: "untranslated", path: "/decode", header: "billing", wantLocal: "billing", wantRemote: "billing"},
-		{name: "path wins over header", path: "/orders.acct/decode", header: "billing", wantLocal: "orders", wantRemote: "orders.acct"},
+		{name: "path, translated", path: "/orders.acct/decode", wantLocal: "orders", wantLabel: "orders.acct"},
+		{name: "header, translated", path: "/encode", header: "orders.acct", wantLocal: "orders", wantLabel: "orders.acct"},
+		{name: "label differs from sent", path: "/decode", header: "ns1.new", wantLocal: "ns1", wantLabel: "ns1.old"},
+		{name: "untranslated", path: "/decode", header: "billing", wantLocal: "billing", wantLabel: "billing"},
+		{name: "path wins over header", path: "/orders.acct/decode", header: "billing", wantLocal: "orders", wantLabel: "orders.acct"},
 		{name: "unnamed", path: "/decode"},
 	}
 
@@ -303,7 +314,10 @@ func TestHandlerPassesTheSentAndLocalNames(t *testing.T) {
 			t.Parallel()
 
 			codecs := &fakeCodecs{}
-			h := codecserver.Handler(codecs, fakeNamespaces{"orders.acct": "orders"}, testReporter(t))
+			h := codecserver.Handler(codecs, fakeResolver{
+				"orders.acct": {Local: "orders", Wire: "orders.acct", Label: "orders.acct"},
+				"ns1.new":     {Local: "ns1", Wire: "ns1.new", Label: "ns1.old"},
+			}, testReporter(t))
 
 			headers := map[string]string{"Content-Type": "application/json"}
 			if tc.header != "" {
@@ -313,7 +327,44 @@ func TestHandlerPassesTheSentAndLocalNames(t *testing.T) {
 			rec := serve(t, h, http.MethodPost, tc.path, string(raw), headers)
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Equal(t, []string{tc.wantLocal}, codecs.namespaces)
-			require.Equal(t, []string{tc.wantRemote}, codecs.remotes)
+			require.Equal(t, []string{tc.wantLabel}, codecs.labels)
+		})
+	}
+}
+
+// TestHandlerReportsAmbiguityAfterAuth pins that a name resolving to two
+// identities is refused only after authentication, so an unauthenticated
+// caller learns nothing about how namespaces are configured.
+func TestHandlerReportsAmbiguityAfterAuth(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		authErr  error
+		wantCode int
+		wantBody string
+	}{
+		{name: "rejected caller", authErr: status.Error(codes.Unauthenticated, "no"), wantCode: http.StatusUnauthorized},
+		{name: "accepted caller", wantCode: http.StatusBadRequest, wantBody: "orders"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			codecs := &fakeCodecs{}
+			h := codecserver.Handler(codecs, ambiguousResolver{}, testReporter(t),
+				codecserver.WithAuth(&fakeAuth{err: tc.authErr}))
+
+			rec := serve(t, h, http.MethodPost, "/decode", `{"payloads":[]}`, map[string]string{
+				"Content-Type": "application/json",
+				"X-Namespace":  "orders",
+			})
+			require.Equal(t, tc.wantCode, rec.Code, "body: %s", rec.Body.String())
+			require.Contains(t, rec.Body.String(), tc.wantBody)
+			require.NotContains(t, rec.Body.String(), "local name",
+				"the local name can be the ambiguous one, so suggesting it misleads")
+			require.Empty(t, codecs.namespaces, "an ambiguous name must never reach the codecs")
 		})
 	}
 }
@@ -323,7 +374,7 @@ func TestHandlerPreservesPayloadCountAndOrder(t *testing.T) {
 
 	// The SDK's remote codec client rejects a response whose payload count does
 	// not match the request's, so this is a contract, not a nicety.
-	h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t))
+	h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t))
 
 	in := &common.Payloads{Payloads: []*common.Payload{
 		{Data: []byte("first")},
@@ -348,7 +399,7 @@ func TestHandlerNamespaceRequiredForEncode(t *testing.T) {
 	t.Run("encode without a namespace is rejected", func(t *testing.T) {
 		t.Parallel()
 
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithNamespaceRequired(true))
 
 		rec := serve(t, h, http.MethodPost, "/encode", string(raw),
@@ -360,7 +411,7 @@ func TestHandlerNamespaceRequiredForEncode(t *testing.T) {
 	t.Run("decode without a namespace is still allowed", func(t *testing.T) {
 		t.Parallel()
 
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithNamespaceRequired(true))
 
 		rec := serve(t, h, http.MethodPost, "/decode", string(raw),
@@ -398,7 +449,7 @@ func TestHandlerNamespaceRequiredForDecode(t *testing.T) {
 			t.Parallel()
 
 			codecs := &fakeCodecs{}
-			h := codecserver.Handler(codecs, fakeNamespaces{}, testReporter(t),
+			h := codecserver.Handler(codecs, fakeResolver{}, testReporter(t),
 				codecserver.WithDecodeNamespaceRequired(tc.required))
 
 			headers := map[string]string{"Content-Type": "application/json"}
@@ -426,7 +477,7 @@ func TestHandlerAuth(t *testing.T) {
 		t.Parallel()
 
 		codecs := &fakeCodecs{}
-		h := codecserver.Handler(codecs, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(codecs, fakeResolver{}, testReporter(t),
 			codecserver.WithAuth(&fakeAuth{err: errors.New("bad token")}))
 
 		rec := serve(t, h, http.MethodPost, "/decode", string(raw),
@@ -439,7 +490,7 @@ func TestHandlerAuth(t *testing.T) {
 		t.Parallel()
 
 		a := &fakeAuth{}
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{"payments.a8x72": "payments"}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{"payments.a8x72": {Local: "payments", Wire: "payments.a8x72", Label: "payments.a8x72"}}, testReporter(t),
 			codecserver.WithAuth(a))
 
 		rec := serve(t, h, http.MethodPost, "/decode", string(raw), map[string]string{
@@ -459,7 +510,7 @@ func TestHandlerAuth(t *testing.T) {
 
 		a := &fakeAuth{}
 		codecs := &fakeCodecs{}
-		h := codecserver.Handler(codecs, fakeNamespaces{}, testReporter(t), codecserver.WithAuth(a))
+		h := codecserver.Handler(codecs, fakeResolver{}, testReporter(t), codecserver.WithAuth(a))
 
 		rec := serve(t, h, http.MethodPost, "/alpha/encode", string(raw), map[string]string{
 			"Content-Type": "application/json",
@@ -476,7 +527,7 @@ func TestHandlerAuth(t *testing.T) {
 
 		a := &fakeAuth{secure: []string{"x-namespace"}}
 		codecs := &fakeCodecs{}
-		h := codecserver.Handler(codecs, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(codecs, fakeResolver{}, testReporter(t),
 			codecserver.WithNamespaceRequired(true),
 			codecserver.WithAuth(a))
 
@@ -493,7 +544,7 @@ func TestHandlerAuth(t *testing.T) {
 	t.Run("an unauthenticated request without a namespace is 401, not 400", func(t *testing.T) {
 		t.Parallel()
 
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithNamespaceRequired(true),
 			codecserver.WithAuth(&fakeAuth{err: errors.New("bad token")}))
 
@@ -518,7 +569,7 @@ func TestHandlerAuth(t *testing.T) {
 			t.Run(tt.code.String(), func(t *testing.T) {
 				t.Parallel()
 
-				h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+				h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 					codecserver.WithAuth(&fakeAuth{err: status.Error(tt.code, "x")}))
 
 				rec := serve(t, h, http.MethodPost, "/decode", string(raw),
@@ -531,7 +582,7 @@ func TestHandlerAuth(t *testing.T) {
 	t.Run("a rejected token is 401 on download too", func(t *testing.T) {
 		t.Parallel()
 
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithAuth(&fakeAuth{err: errors.New("bad token")}))
 
 		rec := serve(t, h, http.MethodPost, "/download", string(raw),
@@ -545,7 +596,7 @@ func TestHandlerAuth(t *testing.T) {
 		// A body this handler cannot parse would 400 on its own, so this only
 		// means something if auth ran first: it pins that auth runs before body
 		// parsing, not just before the codec call.
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithAuth(&fakeAuth{err: errors.New("bad token")}))
 
 		rec := serve(t, h, http.MethodPost, "/decode", "{not json",
@@ -560,7 +611,7 @@ func TestHandlerCORS(t *testing.T) {
 	newHandler := func(t *testing.T) http.Handler {
 		t.Helper()
 
-		return codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		return codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithCORS([]string{"https://cloud.temporal.io"}, true),
 			// A preflight carries no credentials, so it must be answered ahead of auth.
 			codecserver.WithAuth(&fakeAuth{err: errors.New("bad token")}))
@@ -592,7 +643,7 @@ func TestHandlerCORS(t *testing.T) {
 		t.Parallel()
 
 		a := &fakeAuth{err: errors.New("bad token")}
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithCORS([]string{"https://cloud.temporal.io"}, true),
 			codecserver.WithAuth(a))
 
@@ -622,7 +673,7 @@ func TestHandlerCORS(t *testing.T) {
 	t.Run("a successful POST from an allowed origin carries the allow-origin header", func(t *testing.T) {
 		t.Parallel()
 
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithCORS([]string{"https://cloud.temporal.io"}, true))
 
 		raw, err := protojson.Marshal(&common.Payloads{Payloads: []*common.Payload{{Data: []byte("x")}}})
@@ -662,7 +713,7 @@ func TestHandlerRejectsOversizedBody(t *testing.T) {
 	t.Run("a valid body over the cap is rejected for exceeding it", func(t *testing.T) {
 		t.Parallel()
 
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithMaxBodyBytes(limit))
 
 		body := payload(t, 256)
@@ -677,7 +728,7 @@ func TestHandlerRejectsOversizedBody(t *testing.T) {
 	t.Run("a valid body under the cap is served", func(t *testing.T) {
 		t.Parallel()
 
-		h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, testReporter(t),
+		h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, testReporter(t),
 			codecserver.WithMaxBodyBytes(limit))
 
 		body := payload(t, 2)
@@ -696,7 +747,7 @@ func TestHandlerRequiresReporter(t *testing.T) {
 	// the first request, which surfaces as a 500 and contradicts the all-4xx
 	// property; failing at construction catches the wiring error instead.
 	require.PanicsWithValue(t, "codecserver: Handler requires a non-nil reporter", func() {
-		codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, nil)
+		codecserver.Handler(&fakeCodecs{}, fakeResolver{}, nil)
 	})
 }
 
@@ -720,7 +771,7 @@ func TestHandlerHoldsDecodeBudgetThroughWrite(t *testing.T) {
 			t.Parallel()
 
 			codecs := &fakeCodecs{}
-			h := codecserver.Handler(codecs, fakeNamespaces{}, testReporter(t))
+			h := codecserver.Handler(codecs, fakeResolver{}, testReporter(t))
 			logged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				h.ServeHTTP(&eventWriter{ResponseWriter: w, codecs: codecs}, r)
 			})
@@ -744,7 +795,7 @@ func TestHandlerCodecFailureHidesDetail(t *testing.T) {
 	// message; none of that may reach the response body.
 	sensitive := "kms: AccessDenied unwrapping arn:aws:kms:us-east-1:111122223333:key/abcd-ef01"
 	codecs := &fakeCodecs{err: errors.New(sensitive)}
-	h := codecserver.Handler(codecs, fakeNamespaces{}, testReporter(t))
+	h := codecserver.Handler(codecs, fakeResolver{}, testReporter(t))
 
 	raw, err := protojson.Marshal(&common.Payloads{Payloads: []*common.Payload{{Data: []byte("x")}}})
 	require.NoError(t, err)
@@ -765,7 +816,7 @@ func TestHandlerLogsCodecFailure(t *testing.T) {
 	// sees a failing counter with nothing saying why.
 	cause := errors.New("kms: AccessDenied unwrapping arn:aws:kms:us-east-1:111122223333:key/abcd-ef01")
 	log := logger.NewTestLogger()
-	h := codecserver.Handler(&fakeCodecs{err: cause}, fakeNamespaces{}, testReporter(t),
+	h := codecserver.Handler(&fakeCodecs{err: cause}, fakeResolver{}, testReporter(t),
 		codecserver.WithLogger(log))
 
 	raw, err := protojson.Marshal(&common.Payloads{Payloads: []*common.Payload{{Data: []byte("x")}}})
@@ -789,7 +840,7 @@ func TestHandlerReportsRejections(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	r := codecserver.NewReporter(metrics.New("test", promauto.With(reg)).ForSubsystem("codec_server"))
-	h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, r,
+	h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, r,
 		codecserver.WithAuth(&fakeAuth{err: errors.New("bad token")}))
 
 	rec := serve(t, h, http.MethodPost, "/payments/decode", "{}",
@@ -828,7 +879,7 @@ func TestHandlerReportsRouteAsThePatternNotThePath(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	r := codecserver.NewReporter(metrics.New("test", promauto.With(reg)).ForSubsystem("codec_server"))
-	h := codecserver.Handler(&fakeCodecs{}, fakeNamespaces{}, r)
+	h := codecserver.Handler(&fakeCodecs{}, fakeResolver{}, r)
 
 	raw, err := protojson.Marshal(&common.Payloads{Payloads: []*common.Payload{{Data: []byte("x")}}})
 	require.NoError(t, err)

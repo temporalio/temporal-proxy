@@ -8,9 +8,11 @@ option go_package = "go.temporal.io/proxy/pkg/api/auth/v1;auth";
 // the proxy takes the method from the stream it accepted and the namespace from
 // the first request message, so a caller cannot forge either by sending a
 // header. For an HTTP request the proxy takes the group, method, and path from
-// the route it matched, and the namespace as that route group names it, such as
-// the codec server's path segment or X-Namespace header; the caller chooses that
-// namespace, and the proxy acts on the namespace it authorized.
+// the route it matched, and the namespace that route group resolves from the
+// request. The codec server resolves its path segment or X-Namespace header,
+// which may be the name an upstream knows, to the local namespace a gRPC call
+// for it would carry; the caller chooses that name, and the proxy acts on the
+// namespace it authorized.
 message Target {
   // full_name is the gRPC full method being invoked, leading slash included, as
   // in "/temporal.api.workflowservice.v1.WorkflowService/DescribeNamespace". It

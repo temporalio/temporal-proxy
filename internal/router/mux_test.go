@@ -113,3 +113,48 @@ func TestMuxSwitchZeroMatcherMatchesOnlyEmpty(t *testing.T) {
 	require.Equal(t, "unset", got)
 	require.Equal(t, OutcomeMatch, outcome)
 }
+
+// TestMuxServes pins which upstreams Serves reports for a namespace alone.
+// Treating every upstream as reachable once a metadata rule matches fails
+// "unreachable upstream"; returning at the first metadata rule for upstream
+// fails "metadata rule before literal rule"; skipping metadata rules fails
+// "metadata rule's upstream".
+func TestMuxServes(t *testing.T) {
+	t.Parallel()
+
+	prod := Rule{upstream: "prod", ns: match.MustCompile("prod-*")}
+	orders := Rule{upstream: "orders-up", ns: match.MustCompile("orders")}
+	eu := Rule{upstream: "cluster-3", ns: match.MustCompile("eu-*"), meta: map[string]match.Matcher{"x-cluster": match.MustCompile("3")}}
+	dc := Rule{upstream: "dc-b", ns: match.MustCompile("*"), meta: map[string]match.Matcher{"x-dc": match.MustCompile("b")}}
+	ordersDC := Rule{upstream: "orders-up", ns: match.MustCompile("*"), meta: map[string]match.Matcher{"x-dc": match.MustCompile("b")}}
+
+	tests := []struct {
+		name       string
+		mux        *Mux
+		ns         string
+		upstream   string
+		wantServes bool
+		wantNamed  bool
+	}{
+		{name: "literal rule names it", mux: New("primary", "", orders, prod), ns: "orders", upstream: "orders-up", wantServes: true, wantNamed: true},
+		{name: "literal rule excludes default", mux: New("primary", "", orders, prod), ns: "orders", upstream: "primary"},
+		{name: "glob rule does not name it", mux: New("primary", "", prod, eu, dc), ns: "prod-1", upstream: "prod", wantServes: true},
+		{name: "metadata rule's upstream", mux: New("primary", "", prod, eu, dc), ns: "orders", upstream: "dc-b", wantServes: true},
+		{name: "default past a metadata rule", mux: New("primary", "", prod, eu, dc), ns: "orders", upstream: "primary", wantServes: true},
+		{name: "unreachable upstream", mux: New("primary", "", prod, eu, dc), ns: "orders", upstream: "prod"},
+		{name: "metadata rule before literal rule", mux: New("primary", "", ordersDC, orders), ns: "orders", upstream: "orders-up", wantServes: true, wantNamed: true},
+		{name: "metadata rule for another namespace", mux: New("primary", "", prod, eu), ns: "orders", upstream: "cluster-3"},
+		{name: "no default is unroutable", mux: New("", "", prod), ns: "orders", upstream: ""},
+		{name: "system upstream is never chosen", mux: New("primary", "system", prod), ns: "orders", upstream: "system"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			serves, named := tt.mux.Serves(tt.ns, tt.upstream)
+			require.Equal(t, tt.wantServes, serves)
+			require.Equal(t, tt.wantNamed, named)
+		})
+	}
+}
