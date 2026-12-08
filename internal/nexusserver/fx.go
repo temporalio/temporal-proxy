@@ -2,13 +2,17 @@
 package nexusserver
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
 	nexushandler "github.com/temporalio/nexus-connector-inbound-http/handler"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.uber.org/fx"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"go.temporal.io/proxy/internal/api"
 	"go.temporal.io/proxy/internal/auth"
@@ -62,7 +66,7 @@ func newServer(p params) (*Server, error) {
 		if connector.MaxRequestBodySize != 0 {
 			options.MaxRequestBodySize = nexushandler.MaxRequestBodySize(connector.MaxRequestBodySize)
 		}
-		handler, err := nexushandler.New(workflowservice.NewWorkflowServiceClient(conn), options)
+		handler, err := nexushandler.New(mountedClient{workflowservice.NewWorkflowServiceClient(conn)}, options)
 		if err != nil {
 			return nil, fmt.Errorf("nexus connector %q: %w", connector.Name, err)
 		}
@@ -93,4 +97,22 @@ func newServer(p params) (*Server, error) {
 	p.Lifecycle.Append(fx.Hook{OnStart: server.Start, OnStop: server.Stop})
 
 	return &Server{Server: server}, nil
+}
+
+// mountedClient keeps the mount's Start policy on its WorkflowService client.
+// The shared handler can keep forwarding these fields in standalone mode.
+type mountedClient struct {
+	workflowservice.WorkflowServiceClient
+}
+
+func (c mountedClient) StartNexusOperationExecution(
+	ctx context.Context, req *workflowservice.StartNexusOperationExecutionRequest, opts ...grpc.CallOption,
+) (*workflowservice.StartNexusOperationExecutionResponse, error) {
+	if len(req.GetCompletionCallbacks()) > 0 {
+		return nil, status.Error(codes.InvalidArgument, "completionCallbacks must not be provided")
+	}
+	if len(req.GetLinks()) > 0 {
+		return nil, status.Error(codes.InvalidArgument, "links must not be provided")
+	}
+	return c.WorkflowServiceClient.StartNexusOperationExecution(ctx, req, opts...)
 }

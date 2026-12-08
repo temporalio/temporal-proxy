@@ -31,13 +31,13 @@ func TestNexusHTTPContractAndClientMetadata(t *testing.T) {
 		status                int
 		response              proto.Message
 	}{
-		{http.MethodPost, "/operations/op", startBody, workflowservice.WorkflowService_StartNexusOperationExecution_FullMethodName, http.StatusCreated, &workflowservice.StartNexusOperationExecutionResponse{RunId: "run", Started: true}},
+		{http.MethodPost, "/operations/op", startBody[:len(startBody)-1] + `,"namespace":null,"operationId":"body-op","requestId":"body-id"}`, workflowservice.WorkflowService_StartNexusOperationExecution_FullMethodName, http.StatusCreated, &workflowservice.StartNexusOperationExecutionResponse{RunId: "run", Started: true}},
 		{http.MethodGet, "/operations/op?runId=run", "", workflowservice.WorkflowService_DescribeNexusOperationExecution_FullMethodName, http.StatusOK, &workflowservice.DescribeNexusOperationExecutionResponse{RunId: "run"}},
 		{http.MethodGet, "/operations/op/poll?waitStage=Started", "", workflowservice.WorkflowService_PollNexusOperationExecution_FullMethodName, http.StatusOK, &workflowservice.PollNexusOperationExecutionResponse{OperationToken: "token"}},
 		{http.MethodGet, "/operations?pageSize=2", "", workflowservice.WorkflowService_ListNexusOperationExecutions_FullMethodName, http.StatusOK, &workflowservice.ListNexusOperationExecutionsResponse{}},
 		{http.MethodGet, "/operation-count", "", workflowservice.WorkflowService_CountNexusOperationExecutions_FullMethodName, http.StatusOK, &workflowservice.CountNexusOperationExecutionsResponse{Count: 2}},
-		{http.MethodPost, "/operations/op/cancel?runId=run", `{"reason":"stop"}`, workflowservice.WorkflowService_RequestCancelNexusOperationExecution_FullMethodName, http.StatusAccepted, &workflowservice.RequestCancelNexusOperationExecutionResponse{}},
-		{http.MethodPost, "/operations/op/terminate?runId=run", "", workflowservice.WorkflowService_TerminateNexusOperationExecution_FullMethodName, http.StatusOK, &workflowservice.TerminateNexusOperationExecutionResponse{}},
+		{http.MethodPost, "/operations/op/cancel?runId=run", `{"reason":"stop","namespace":"","operation_id":"body-op","request_id":"body-id"}`, workflowservice.WorkflowService_RequestCancelNexusOperationExecution_FullMethodName, http.StatusAccepted, &workflowservice.RequestCancelNexusOperationExecutionResponse{}},
+		{http.MethodPost, "/operations/op/terminate?runId=run", `{"namespace":null,"operationId":"body-op","requestId":"body-id"}`, workflowservice.WorkflowService_TerminateNexusOperationExecution_FullMethodName, http.StatusOK, &workflowservice.TerminateNexusOperationExecutionResponse{}},
 	}
 	type recordedCall struct {
 		method   string
@@ -149,23 +149,40 @@ func TestNexusHTTPContractAndClientMetadata(t *testing.T) {
 		})
 	}
 	for _, action := range []string{"", "/cancel", "/terminate"} {
-		fields := []string{"namespace", "operationId", "operation_id", "requestId", "request_id"}
-		if action == "" {
-			fields = append(fields, "links", "completionCallbacks", "completion_callbacks")
-		}
-		for _, field := range fields {
-			t.Run("excluded/operations/op"+action+"/"+field, func(t *testing.T) {
-				for _, value := range []string{`null`, `""`, `[]`, `"provided"`} {
-					body := fmt.Sprintf(`{%q:%s}`, field, value)
-					if action == "" {
-						body = startBody[:len(startBody)-1] + "," + body[1:]
-					}
-					response := request(t, http.MethodPost, "/operations/op"+action, body, http.StatusBadRequest)
-					require.Contains(t, response, field+" must not be provided")
-					require.Empty(t, calls, "rejected body reached WorkflowService")
-				}
-			})
-		}
+		t.Run("rejects-body-namespace"+action, func(t *testing.T) {
+			body := `{"namespace":"different-namespace"}`
+			if action == "" {
+				body = startBody[:len(startBody)-1] + "," + body[1:]
+			}
+			response := request(t, http.MethodPost, "/operations/op"+action, body, http.StatusBadRequest)
+			require.Contains(t, response, "namespace must not be provided")
+			require.Empty(t, calls, "rejected body reached WorkflowService")
+		})
+	}
+	for _, test := range []struct {
+		field string
+		value string
+	}{
+		{"completionCallbacks", `[{"nexusHandler":{"taskQueueName":"callbacks","service":"service","operation":"complete"}}]`},
+		{"links", `[{"workflowEvent":{"namespace":"parity-caller","workflowId":"workflow"}}]`},
+	} {
+		t.Run("mount-policy/"+test.field, func(t *testing.T) {
+			body := fmt.Sprintf(`%s,%q:%s}`, startBody[:len(startBody)-1], test.field, test.value)
+			const path = "/operations/op"
+			response := httpCall(t, "http://"+proxy.NexusHTTPAddr()+"/caller", http.MethodPost, path, body, http.StatusBadRequest)
+			require.Contains(t, response, test.field+" must not be provided")
+			require.Empty(t, calls, "rejected body reached WorkflowService")
+
+			httpCall(t, standaloneHTTP.URL, http.MethodPost, path, body, http.StatusCreated)
+			start := readCall(t).request.(*workflowservice.StartNexusOperationExecutionRequest)
+			if test.field == "links" {
+				require.Len(t, start.GetLinks(), 1)
+				require.Equal(t, "workflow", start.GetLinks()[0].GetWorkflowEvent().GetWorkflowId())
+			} else {
+				require.Len(t, start.GetCompletionCallbacks(), 1)
+				require.Equal(t, "callbacks", start.GetCompletionCallbacks()[0].GetNexusHandler().GetTaskQueueName())
+			}
+		})
 	}
 	t.Run("worker-route-keeps-worker-identity", func(t *testing.T) {
 		ctx := metadata.AppendToOutgoingContext(proxy.Context(), "client-name", "temporal-go", "client-version", "worker-version")
