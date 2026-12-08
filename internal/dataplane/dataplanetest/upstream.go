@@ -90,6 +90,18 @@ func (u *Upstream) GetSystemInfo(
 	return &workflowservice.GetSystemInfoResponse{}, nil
 }
 
+// StartNexusOperationExecution records the call and answers with an empty
+// response. Its request carries a namespace and an input payload, so it
+// exercises namespace translation and the payload codecs in the outbound
+// direction.
+func (u *Upstream) StartNexusOperationExecution(
+	ctx context.Context, req *workflowservice.StartNexusOperationExecutionRequest,
+) (*workflowservice.StartNexusOperationExecutionResponse, error) {
+	u.record(ctx, req)
+
+	return &workflowservice.StartNexusOperationExecutionResponse{}, nil
+}
+
 // Metadata is the incoming metadata of the most recent request, or nil before
 // the first one arrives.
 func (u *Upstream) Metadata() metadata.MD {

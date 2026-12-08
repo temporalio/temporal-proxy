@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/proxy/internal/app"
 	"go.temporal.io/proxy/internal/auth"
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/dataplane"
 	"go.temporal.io/proxy/internal/httpserver"
 	"go.temporal.io/proxy/internal/nexusserver"
 	"go.temporal.io/proxy/internal/server"
@@ -48,6 +49,7 @@ type Fixture struct {
 	reg         prometheus.Gatherer
 	httpServer  *httpserver.Server
 	nexusServer *nexusserver.Server
+	clients     *dataplane.NamespaceClients
 }
 
 type (
@@ -120,12 +122,13 @@ func Start(t *testing.T, cfg *config.Config, opts ...Option) *Fixture {
 	var dp *server.Server
 	var httpSvr *httpserver.Server
 	var nexusSvr *nexusserver.Server
+	var clients *dataplane.NamespaceClients
 	a := app.New(app.Inputs{
 		Context:  t.Context(),
 		Logger:   logger.NewNoopLogger(),
 		Config:   config.Supply(cfg),
 		Registry: reg,
-	}, append(o.fx, fx.Populate(&dp, &httpSvr, &nexusSvr))...)
+	}, append(o.fx, fx.Populate(&dp, &httpSvr, &nexusSvr, &clients))...)
 	require.NoError(t, a.Err())
 
 	ctx, cancel := context.WithTimeout(t.Context(), lifecycleTimeout)
@@ -143,6 +146,7 @@ func Start(t *testing.T, cfg *config.Config, opts ...Option) *Fixture {
 
 	fixture := newFixture(t, dp, reg, httpSvr)
 	fixture.nexusServer = nexusSvr
+	fixture.clients = clients
 	return fixture
 }
 
@@ -150,6 +154,9 @@ func Start(t *testing.T, cfg *config.Config, opts ...Option) *Fixture {
 // test asserts against it directly: the /metrics endpoint is bound to an
 // ephemeral port nothing reports.
 func (f *Fixture) Gatherer() prometheus.Gatherer { return f.reg }
+
+// NamespaceClients is the in-process path used by the mounted HTTP handler.
+func (f *Fixture) NamespaceClients() *dataplane.NamespaceClients { return f.clients }
 
 // Addr is the address the gateway is accepting on.
 func (f *Fixture) Addr() string { return f.dp.Addr().String() }
