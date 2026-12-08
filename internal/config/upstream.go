@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"go.temporal.io/proxy/internal/cloud"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/template"
 	"go.temporal.io/proxy/internal/transport/resolve"
 	"go.temporal.io/proxy/pkg/validation"
@@ -69,8 +70,8 @@ type (
 		Suffix    string             `yaml:"suffix"`
 		Overrides []NamespaceMapping `yaml:"overrides"`
 
-		localToRemote map[string]string
-		remoteToLocal map[string]string
+		compiled namespace.Rules
+		prepared bool
 	}
 
 	// NamespaceMapping is one explicit local/remote namespace pair, used to
@@ -202,9 +203,8 @@ func (u *Upstream) compile() error {
 	}
 
 	u.hostTmpl, u.serverNameTmpl = host, serverName
-	u.Namespaces.Rules.compile()
 
-	return nil
+	return u.Namespaces.Rules.compile()
 }
 
 // reset drops the upstream's derived state.
@@ -381,11 +381,7 @@ func (c *NamespaceConfig) Validate() error {
 func (r *NamespaceRules) Local(remoteNS string) string {
 	r.mustBeCompiled()
 
-	if v, ok := r.remoteToLocal[remoteNS]; ok {
-		return v
-	}
-
-	return strings.TrimPrefix(strings.TrimSuffix(remoteNS, r.Suffix), r.Prefix)
+	return r.compiled.Local(remoteNS)
 }
 
 // Remote returns the remote namespace name that corresponds to localNS. If an
@@ -395,11 +391,7 @@ func (r *NamespaceRules) Local(remoteNS string) string {
 func (r *NamespaceRules) Remote(localNS string) string {
 	r.mustBeCompiled()
 
-	if v, ok := r.localToRemote[localNS]; ok {
-		return v
-	}
-
-	return fmt.Sprintf("%s%s%s", r.Prefix, localNS, r.Suffix)
+	return r.compiled.Remote(localNS)
 }
 
 // Validate checks that override entries are complete and that no local or
@@ -431,25 +423,32 @@ func (r *NamespaceRules) Configured() bool {
 	return r.Prefix != "" || r.Suffix != "" || len(r.Overrides) > 0
 }
 
-// compile builds the override lookup maps from Overrides.
-func (r *NamespaceRules) compile() {
-	r.localToRemote = make(map[string]string, len(r.Overrides))
-	r.remoteToLocal = make(map[string]string, len(r.Overrides))
-	for _, m := range r.Overrides {
-		r.localToRemote[m.Local] = m.Remote
-		r.remoteToLocal[m.Remote] = m.Local
+// compile builds the mapping that Remote and Local use.
+func (r *NamespaceRules) compile() error {
+	overrides := make([]namespace.Override, len(r.Overrides))
+	for i, m := range r.Overrides {
+		overrides[i] = namespace.Override{Local: m.Local, Remote: m.Remote}
 	}
+
+	compiled, err := namespace.NewRules(r.Prefix, r.Suffix, overrides)
+	if err != nil {
+		return err
+	}
+
+	r.compiled, r.prepared = compiled, true
+
+	return nil
 }
 
-// reset drops the compiled lookup maps.
+// reset drops the compiled mapping.
 func (r *NamespaceRules) reset() {
-	r.localToRemote, r.remoteToLocal = nil, nil
+	r.compiled, r.prepared = namespace.Rules{}, false
 }
 
 // mustBeCompiled panics unless compile has run, so an unprepared config fails
 // loudly instead of silently ignoring its overrides.
 func (r *NamespaceRules) mustBeCompiled() {
-	if r.localToRemote == nil {
+	if !r.prepared {
 		panic("config: NamespaceRules used before Config.Prepare")
 	}
 }
