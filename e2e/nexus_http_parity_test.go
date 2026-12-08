@@ -77,9 +77,9 @@ func TestNexusHTTPContractAndClientMetadata(t *testing.T) {
 		}},
 	})
 	standalone, err := connector.NewHandler(t.Context(), connector.Options{
-		Connection: connector.ConnectionOptionsFromClientOptions{ClientOptions: &client.Options{
+		ClientOptions: &client.Options{
 			HostPort: lis.Addr().String(), Namespace: namespace, Identity: "mounted",
-		}},
+		},
 	})
 	require.NoError(t, err)
 	t.Cleanup(standalone.Close)
