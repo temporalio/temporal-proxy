@@ -317,6 +317,30 @@ a rotation that keeps failing:
 increase(tmprl_proxy_tls_reloads_total{result="failure"}[10m]) > 0
 ```
 
+## Nexus endpoint keys
+
+An encrypting proxy can select a distinct key policy for each Nexus Endpoint:
+
+```yaml
+encryption:
+  enabled: true
+  namespaceBinding: strict
+  default:
+    uri: awskms:///alias/namespace-default
+    duration: 1h
+  nexusEndpoints:
+    payments:
+      uri: awskms:///alias/nexus-payments
+      duration: 1h
+```
+
+Endpoint policies apply to Nexus operation inputs and to outcomes carrying
+Nexus serialization context from the worker. The proxy keeps the producer's
+Namespace binding. It opens ciphertext using the key ID in the envelope.
+The Namespace key policy is used when the Endpoint has no policy or the worker
+does not send context. A policy applies to the named Endpoint across this
+proxy's upstreams.
+
 ## Namespace binding
 
 With binding on, the proxy records the Namespace a payload was sealed under in its `encryption-namespace` metadata and

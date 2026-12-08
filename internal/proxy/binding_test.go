@@ -17,6 +17,8 @@ import (
 	"go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/history/v1"
 	"go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/notificationservice/v1"
+	apiproxy "go.temporal.io/api/proxy"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -137,6 +139,27 @@ func TestEncryptionExemptsNexusPayloads(t *testing.T) {
 		return sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), "billing")
 	}
 
+	callbackWith := func(t *testing.T, source *common.Payload) proto.Message {
+		t.Helper()
+		request := &notificationservice.OnCompleteRequest{
+			Result:        &notificationservice.OnCompleteRequest_Success{Success: theirs(t)},
+			SourceContext: source,
+		}
+		data, err := proto.Marshal(request)
+		require.NoError(t, err)
+		payload := &common.Payload{
+			Metadata: map[string][]byte{
+				"encoding":                        []byte("binary/protobuf"),
+				"messageType":                     []byte(request.ProtoReflect().Descriptor().FullName()),
+				apiproxy.SystemPayloadMetadataKey: []byte("true"),
+			},
+			Data: data,
+		}
+		return &workflowservice.PollNexusTaskQueueResponse{Request: &nexus.Request{
+			Variant: &nexus.Request_StartOperation{StartOperation: &nexus.StartOperationRequest{Payload: payload}},
+		}}
+	}
+
 	historyWith := func(attrs *history.HistoryEvent) *workflowservice.GetWorkflowExecutionHistoryResponse {
 		return &workflowservice.GetWorkflowExecutionHistoryResponse{
 			History: &history.History{Events: []*history.HistoryEvent{attrs}},
@@ -148,6 +171,19 @@ func TestEncryptionExemptsNexusPayloads(t *testing.T) {
 		reply   func(t *testing.T) proto.Message
 		wantErr bool
 	}{
+		{
+			name: "worker callback outcome can cross namespaces",
+			reply: func(t *testing.T) proto.Message {
+				return callbackWith(t, sealThroughInterceptor(t, realVault(t, crypto.BindingPermissive), "orders"))
+			},
+		},
+		{
+			name: "worker callback source context retains namespace binding",
+			reply: func(t *testing.T) proto.Message {
+				return callbackWith(t, theirs(t))
+			},
+			wantErr: true,
+		},
 		{
 			name: "nexus start operation request",
 			reply: func(t *testing.T) proto.Message {
@@ -398,6 +434,10 @@ func TestCrossingCoversEveryNexusField(t *testing.T) {
 	t.Parallel()
 
 	crosses := map[protoreflect.FullName]bool{
+		"temporal.api.common.v1.Callback.NexusHandler.source_context":                                  false,
+		"temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest.completion_callbacks":     false,
+		"temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse.completion_callbacks": false,
+
 		"temporal.api.command.v1.ScheduleNexusOperationCommandAttributes.input":                 false,
 		"temporal.api.history.v1.NexusOperationCanceledEventAttributes.failure":                 true,
 		"temporal.api.history.v1.NexusOperationCancelRequestFailedEventAttributes.failure":      true,

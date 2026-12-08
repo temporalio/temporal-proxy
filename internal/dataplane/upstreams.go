@@ -27,10 +27,16 @@ type (
 	// before it serves.
 	upstreams struct {
 		handlers map[string]grpc.StreamHandler
+		clients  map[string]upstreamClient
 
 		// ready holds only static upstreams' connections; a templated upstream
 		// resolves its target per request and has nothing to open yet.
 		ready []*connect.Conn
+	}
+
+	upstreamClient struct {
+		conn          *connect.Conn
+		responseLimit int64
 	}
 
 	// upstreamParams collects what every upstream is built with. Reloader may be
@@ -68,18 +74,22 @@ func newUpstreams(p upstreamParams) (*upstreams, error) {
 		)
 	}
 
-	out := &upstreams{handlers: make(map[string]grpc.StreamHandler, len(cfg.Upstreams))}
+	out := &upstreams{
+		handlers: make(map[string]grpc.StreamHandler, len(cfg.Upstreams)),
+		clients:  make(map[string]upstreamClient, len(cfg.Upstreams)),
+	}
 	for i := range cfg.Upstreams {
 		up := &cfg.Upstreams[i]
 
-		fw, ready, err := newUpstreamForwarder(&p, up)
+		fw, conn, eager, err := newUpstreamForwarder(&p, up)
 		if err != nil {
 			return nil, err
 		}
 
-		if ready != nil {
-			out.ready = append(out.ready, ready)
+		if eager {
+			out.ready = append(out.ready, conn)
 		}
+		out.clients[up.Name] = upstreamClient{conn: conn, responseLimit: int64(up.Connection.ResponseLimit())}
 
 		// The gateway calls this upstream's forwarder directly with the stream it
 		// accepted.
@@ -97,11 +107,9 @@ func newUpstreams(p upstreamParams) (*upstreams, error) {
 	return out, nil
 }
 
-// newUpstreamForwarder builds one upstream's forwarder. It returns the
-// forwarder, the connection to open eagerly at start (nil for a templated
-// upstream, which resolves per request and has nothing to open yet), and any
-// error.
-func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwarder, *connect.Conn, error) {
+// newUpstreamForwarder builds the forwarder and the connection it shares with
+// in-process callers. It reports whether to open that connection eagerly.
+func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwarder, *connect.Conn, bool, error) {
 	// Request-independent dial options: namespace translation and outbound
 	// credentials. Per-request credentials are added by the resolver.
 	var dialOpts []grpc.DialOption
@@ -128,7 +136,7 @@ func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwar
 
 	cp, err := outbound.CredentialProviderFor(up.Credentials)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid credentials for upstream %q: %w", up.Name, err)
+		return nil, nil, false, fmt.Errorf("invalid credentials for upstream %q: %w", up.Name, err)
 	}
 	if cp != nil {
 		dialOpts = append(dialOpts, outbound.DialOptions(cp)...)
@@ -151,7 +159,7 @@ func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwar
 
 	cdc, err := p.Codecs.Interceptor(codecOpts...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to build codec interceptor for upstream %q: %w", up.Name, err)
+		return nil, nil, false, fmt.Errorf("failed to build codec interceptor for upstream %q: %w", up.Name, err)
 	}
 
 	dialOpts = append(dialOpts, grpc.WithChainUnaryInterceptor(cdc))
@@ -170,7 +178,7 @@ func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwar
 	if up.IsCloud() {
 		reg, conn, err := cloudAPIConn(p, up)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 
 		dialOpts = append(dialOpts, translation.DialOptions(reg, translation.Via(conn))...)
@@ -178,12 +186,12 @@ func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwar
 
 	res, err := proxy.ResolverFor(up, dialOpts, p.Logger, creds.WithReloader(p.Reloader, "upstream/"+up.Name))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
 	conn, err := connect.NewConn(p.Pool.Scoped("upstream/"+up.Name), res, connect.WithConnections(up.Connection.PoolSize(up.IsTemplated())))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
 	// The budget is held until the response is sent, not just while the codec
@@ -194,17 +202,10 @@ func newUpstreamForwarder(p *upstreamParams, up *config.Upstream) (*proxy.Forwar
 		proxy.WithDecodeBudget(p.Limiter, int64(up.Connection.ResponseLimit())),
 	)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
-	// Only a static upstream holds a connection worth opening before serving; a
-	// templated one resolves its target per request.
-	var ready *connect.Conn
-	if res.IsStatic() {
-		ready = conn
-	}
-
-	return fw, ready, nil
+	return fw, conn, res.IsStatic(), nil
 }
 
 // translates reports whether any upstream will have method translation

@@ -32,6 +32,7 @@ var Module = fx.Options(
 		newCodecs,
 		newUpstreams,
 		newMux,
+		newNamespaceClients,
 		newDirector,
 		newGateway,
 		newAbort,

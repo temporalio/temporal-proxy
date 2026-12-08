@@ -157,11 +157,15 @@ func WithDecryptOnlyKey(k KEK) KEKRegistryOption {
 // falling back to the default key when none is registered.
 // It returns DEKMaterial containing the KEK ID and the base64-encoded ciphertext.
 func (r *KEKRegistry) Encrypt(ctx context.Context, ns string, dek *DEK) (*DEKMaterial, error) {
+	return r.encryptForScope(ctx, ns, ns, dek)
+}
+
+func (r *KEKRegistry) encryptForScope(ctx context.Context, keyScope, ns string, dek *DEK) (*DEKMaterial, error) {
 	if dek == nil {
 		return nil, errors.New("dek must not be nil")
 	}
 
-	k, ok := r.keks[ns]
+	k, ok := r.keks[keyScope]
 	if !ok {
 		k = r.defaultKey
 	}

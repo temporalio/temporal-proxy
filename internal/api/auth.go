@@ -148,6 +148,8 @@ func protoHTTPGroup(g meta.HTTPGroup) auth.HTTPTarget_Group {
 		return auth.HTTPTarget_GROUP_CODEC_SERVER
 	case meta.HTTPGroupPProf:
 		return auth.HTTPTarget_GROUP_PPROF
+	case meta.HTTPGroupNexus:
+		return auth.HTTPTarget_GROUP_NEXUS
 	default:
 		return auth.HTTPTarget_GROUP_UNSPECIFIED
 	}

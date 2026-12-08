@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 
@@ -11,6 +12,7 @@ import (
 	"go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/history/v1"
 	"go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/notificationservice/v1"
 	"go.temporal.io/api/proxy"
 	"go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -44,6 +46,9 @@ type (
 		// Vault is present regardless, so payloads sealed earlier stay readable
 		// after sealing is turned off for new traffic.
 		Encrypt bool
+
+		// NexusEndpointKeys lists the Endpoint policies installed in the vault.
+		NexusEndpointKeys map[string]config.KeyPolicy
 
 		// EncodeFailures moves the message and stack trace of outbound failures into
 		// a payload, as the Temporal SDK does with EncodeCommonAttributes, so they
@@ -108,9 +113,10 @@ type (
 	// local namespace that selects the key policy, the namespace sealed payloads
 	// are bound to, and whether opened payloads must be bound to that namespace.
 	scope struct {
-		ns    string
-		label string
-		check bool
+		ns          string
+		label       string
+		check       bool
+		endpointKey string
 	}
 
 	// codecOpt builds the [codec.Option] for one codec, given the request the
@@ -208,7 +214,11 @@ func NewCodecs(opts CodecOptions) (*Codecs, error) {
 			c.outboundLimit = runtime.NumCPU()
 		}
 
+		endpoints := maps.Clone(opts.NexusEndpointKeys)
 		enc := func(ctx context.Context, s scope) codec.Option {
+			if _, ok := endpoints[s.endpointKey]; !ok {
+				s.endpointKey = ""
+			}
 			return codec.WithCipher(&cipher{ctx: ctx, s: s, v: opts.Vault, r: opts.Reporter})
 		}
 
@@ -480,10 +490,10 @@ func visitPayloads(
 	return &proxy.VisitPayloadsOptions{
 		ConcurrencyLimit:     limit,
 		SkipSearchAttributes: true,
-		ContextHook:          markCrossing,
+		ContextHook:          markPayloadContext,
 		Visitor: func(ctx *proxy.VisitPayloadsContext, payloads []*common.Payload) ([]*common.Payload, error) {
 			ns := meta.NamespaceFrom(ctx)
-			s := scope{ns: ns, label: remoteName(remote, ns), check: !crosses(ctx, payloads)}
+			s := scope{ns: ns, label: remoteName(remote, ns), check: !crosses(ctx, payloads), endpointKey: nexusEndpointFromContext(ctx, payloads)}
 
 			return apply(ctx, s, opts, skip, fn, payloads)
 		},
@@ -504,6 +514,12 @@ func remoteName(remote func(string) string, ns string) string {
 // field [crossingOf] names marks everything beneath it; a Nexus message records
 // its own crossing fields for its children to match.
 func markCrossing(ctx context.Context, m proto.Message) (context.Context, error) {
+	if callback, ok := m.(*notificationservice.OnCompleteRequest); ok {
+		// A callback rides in a Nexus input envelope. Only its outcome crosses
+		// namespaces. The source context was written in the receiver's namespace.
+		return context.WithValue(ctx, crossKey{}, crossing{parts: []proto.Message{callback.GetSuccess(), callback.GetFailure()}}), nil
+	}
+
 	c, _ := ctx.Value(crossKey{}).(crossing)
 	if c.all {
 		return ctx, nil

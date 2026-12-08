@@ -41,11 +41,13 @@ type (
 	// sealed payloads are bound to their namespace; it applies whether or not
 	// Enabled is set, since a decrypt-only proxy still opens payloads.
 	Encryption struct {
-		Enabled          bool                 `yaml:"enabled"`
-		Failures         bool                 `yaml:"failures"`
-		CacheSize        *int                 `yaml:"cacheSize"`
-		Default          *KeyPolicy           `yaml:"default"`
-		Overrides        map[string]KeyPolicy `yaml:"overrides"`
+		Enabled   bool                 `yaml:"enabled"`
+		Failures  bool                 `yaml:"failures"`
+		CacheSize *int                 `yaml:"cacheSize"`
+		Default   *KeyPolicy           `yaml:"default"`
+		Overrides map[string]KeyPolicy `yaml:"overrides"`
+		// NexusEndpoints configures dedicated key policies by Nexus Endpoint name.
+		NexusEndpoints   map[string]KeyPolicy `yaml:"nexusEndpoints"`
 		SkipEncodings    []string             `yaml:"skipEncodings"`
 		NamespaceBinding NamespaceBinding     `yaml:"namespaceBinding"`
 	}
@@ -130,6 +132,15 @@ func (e *Encryption) Validate() error {
 		)
 	}
 
+	for _, endpoint := range slices.Sorted(maps.Keys(e.NexusEndpoints)) {
+		policy := e.NexusEndpoints[endpoint]
+		subject := fmt.Sprintf("nexusEndpoints[%s]", endpoint)
+		rules = append(rules, validation.Field(subject, endpoint, validation.Required[string]()), validation.Nested(subject, &policy))
+	}
+	if len(e.NexusEndpoints) > 0 {
+		rules = append(rules, validation.Field("default", e.Default, validation.Required[*KeyPolicy]()))
+	}
+
 	rules = append(rules,
 		validation.Field("skipEncodings", e.SkipEncodings, validation.Unique[string]()),
 		validation.Children("skipEncodings", e.SkipEncodings, nonBlankEncoding()),
@@ -212,6 +223,11 @@ func (e *Encryption) referentialRules(known map[string]struct{}) []validation.Ru
 	for _, ns := range slices.Sorted(maps.Keys(e.Overrides)) {
 		p := e.Overrides[ns]
 		policy(fmt.Sprintf("encryption.overrides[%s]", ns), &p)
+	}
+
+	for _, endpoint := range slices.Sorted(maps.Keys(e.NexusEndpoints)) {
+		p := e.NexusEndpoints[endpoint]
+		policy(fmt.Sprintf("encryption.nexusEndpoints[%s]", endpoint), &p)
 	}
 
 	return rules

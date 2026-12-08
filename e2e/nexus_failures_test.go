@@ -38,14 +38,24 @@ func TestEndToEndLegacyNexusFailureIsSealed(t *testing.T) {
 	t.Parallel()
 
 	up := dataplanetest.NewUpstream(t)
-	f := dataplanetest.Start(t, nexusConfig(t, up, true))
+	key := testingKeyURIOf(t, 55)
+	cfg := nexusConfig(t, up, true)
+	cfg.Encryption.NexusEndpoints = map[string]config.KeyPolicy{"endpoint": {URI: key, Duration: time.Hour}}
+	f := dataplanetest.Start(t, cfg)
 
 	details := &common.Payload{
 		Metadata: map[string][]byte{wireEncoding: []byte("json/plain")},
 		Data:     []byte(`{"card":"` + cardNumber + `"}`),
 	}
 
-	_, err := respondNexus(t, f, legacyOperationError(t, details))
+	_, err := f.Client().RespondNexusTaskCompleted(f.Context(), &workflowservice.RespondNexusTaskCompletedRequest{
+		Namespace: "ns1",
+		TaskToken: []byte("task-1"),
+		Response:  &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: legacyOperationError(t, details)}},
+		PropagatedNexusSerializationContext: &nexuspb.PropagatedSerializationContext{
+			Endpoint: "endpoint", Service: "service", Operation: "operation",
+		},
+	}, grpc.WaitForReady(true))
 	require.NoError(t, err)
 
 	reply := upstreamReply(t, up)
@@ -69,6 +79,8 @@ func TestEndToEndLegacyNexusFailureIsSealed(t *testing.T) {
 	require.Len(t, sealedDetails, 1)
 	require.Equal(t, wireEncryptedMarker, string(attrs.GetMetadata()[wireEncoding]))
 	require.Equal(t, wireEncryptedMarker, string(sealedDetails[0].GetMetadata()[wireEncoding]))
+	require.Equal(t, "base64key://"+key.Host, string(attrs.GetMetadata()[wireKeyID]))
+	require.Equal(t, "base64key://"+key.Host, string(sealedDetails[0].GetMetadata()[wireKeyID]))
 
 	opened := decodeThroughCodecServer(t, f, []*common.Payload{attrs, sealedDetails[0]}, "ns1")
 	require.Len(t, opened, 2)

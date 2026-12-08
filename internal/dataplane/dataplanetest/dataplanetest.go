@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/proxy/internal/auth"
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/httpserver"
+	"go.temporal.io/proxy/internal/nexusserver"
 	"go.temporal.io/proxy/internal/server"
 	"go.temporal.io/proxy/internal/services"
 	"go.temporal.io/proxy/pkg/logger"
@@ -41,11 +42,12 @@ const (
 // Fixture is a running dataplane and the connections needed to drive it. It
 // stops when the test ends.
 type Fixture struct {
-	t          *testing.T
-	dp         *server.Server
-	conn       *grpc.ClientConn
-	reg        prometheus.Gatherer
-	httpServer *httpserver.Server
+	t           *testing.T
+	dp          *server.Server
+	conn        *grpc.ClientConn
+	reg         prometheus.Gatherer
+	httpServer  *httpserver.Server
+	nexusServer *nexusserver.Server
 }
 
 type (
@@ -117,12 +119,13 @@ func Start(t *testing.T, cfg *config.Config, opts ...Option) *Fixture {
 
 	var dp *server.Server
 	var httpSvr *httpserver.Server
+	var nexusSvr *nexusserver.Server
 	a := app.New(app.Inputs{
 		Context:  t.Context(),
 		Logger:   logger.NewNoopLogger(),
 		Config:   config.Supply(cfg),
 		Registry: reg,
-	}, append(o.fx, fx.Populate(&dp, &httpSvr))...)
+	}, append(o.fx, fx.Populate(&dp, &httpSvr, &nexusSvr))...)
 	require.NoError(t, a.Err())
 
 	ctx, cancel := context.WithTimeout(t.Context(), lifecycleTimeout)
@@ -138,7 +141,9 @@ func Start(t *testing.T, cfg *config.Config, opts ...Option) *Fixture {
 		requireCleanStop(t, a.Stop(stopCtx))
 	})
 
-	return newFixture(t, dp, reg, httpSvr)
+	fixture := newFixture(t, dp, reg, httpSvr)
+	fixture.nexusServer = nexusSvr
+	return fixture
 }
 
 // Gatherer is the registry every collector in this plane registered with. A
@@ -161,6 +166,14 @@ func (f *Fixture) HTTPAddr() string {
 	}
 
 	return f.httpServer.Addr().String()
+}
+
+// NexusHTTPAddr is the dedicated listener address, empty when disabled.
+func (f *Fixture) NexusHTTPAddr() string {
+	if f.nexusServer == nil {
+		return ""
+	}
+	return f.nexusServer.Addr().String()
 }
 
 // Client is a WorkflowService client on the gateway connection.
