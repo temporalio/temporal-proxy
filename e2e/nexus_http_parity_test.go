@@ -6,12 +6,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	connector "github.com/temporalio/nexus-connector-inbound-http"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -73,22 +76,38 @@ func TestNexusHTTPContractAndClientMetadata(t *testing.T) {
 			Connectors: []config.NexusConnector{{Name: "caller", PathPrefix: "/caller", Namespace: namespace, Identity: "mounted"}},
 		}},
 	})
+	standalone, err := connector.NewHandler(t.Context(), connector.Options{
+		Connection: connector.ConnectionOptionsFromClientOptions{ClientOptions: &client.Options{
+			HostPort: lis.Addr().String(), Namespace: namespace, Identity: "mounted",
+		}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(standalone.Close)
+	standaloneHTTP := httptest.NewServer(standalone)
+	t.Cleanup(standaloneHTTP.Close)
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	t.Cleanup(httpClient.CloseIdleConnections)
-	request := func(t *testing.T, method, path, body string, want int) string {
+	httpCall := func(t *testing.T, address, method, path, body string, want int) string {
 		t.Helper()
-		req, err := http.NewRequestWithContext(t.Context(), method, "http://"+proxy.NexusHTTPAddr()+"/caller"+path, strings.NewReader(body))
+		req, err := http.NewRequestWithContext(t.Context(), method, address+path, strings.NewReader(body))
 		require.NoError(t, err)
 		req.Header.Set("Request-Id", "header-id")
 		req.Header.Set("Client-Name", "http-caller")
 		req.Header.Set("Client-Version", "99.9.9")
 		res, err := httpClient.Do(req)
 		require.NoError(t, err)
-		defer res.Body.Close()
+		defer func() { _ = res.Body.Close() }()
 		data, err := io.ReadAll(res.Body)
 		require.NoError(t, err)
 		require.Equal(t, want, res.StatusCode, "%s %s: %s", method, path, data)
 		return string(data)
+	}
+	request := func(t *testing.T, method, path, body string, want int) string {
+		t.Helper()
+		mounted := httpCall(t, "http://"+proxy.NexusHTTPAddr()+"/caller", method, path, body, want)
+		direct := httpCall(t, standaloneHTTP.URL, method, path, body, want)
+		require.JSONEq(t, direct, mounted)
+		return mounted
 	}
 	readCall := func(t *testing.T) recordedCall {
 		t.Helper()
@@ -106,6 +125,11 @@ func TestNexusHTTPContractAndClientMetadata(t *testing.T) {
 			request(t, route.verb, route.path, route.body, route.status)
 			got := readCall(t)
 			require.Equal(t, route.rpc, got.method)
+			direct := readCall(t)
+			require.Equal(t, route.rpc, direct.method)
+			require.True(t, proto.Equal(direct.request.(proto.Message), got.request.(proto.Message)), "standalone %v, mount %v", direct.request, got.request)
+			require.Equal(t, direct.metadata.Get("client-name"), got.metadata.Get("client-name"))
+			require.Equal(t, direct.metadata.Get("client-version"), got.metadata.Get("client-version"))
 			require.Equal(t, namespace, got.request.(interface{ GetNamespace() string }).GetNamespace())
 			require.Equal(t, []string{"temporal-nexus-connector-inbound-http"}, got.metadata.Get("client-name"))
 			require.Equal(t, []string{"0.1.0"}, got.metadata.Get("client-version"))

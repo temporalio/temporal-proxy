@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	nexushandler "github.com/temporalio/nexus-connector-inbound-http/handler"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.uber.org/fx"
 	"google.golang.org/grpc/metadata"
@@ -14,7 +15,6 @@ import (
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/dataplane"
 	"go.temporal.io/proxy/internal/httpserver"
-	"go.temporal.io/proxy/internal/nexushttp"
 	"go.temporal.io/proxy/internal/rpc"
 	"go.temporal.io/proxy/internal/transport/creds"
 	"go.temporal.io/proxy/internal/transport/meta"
@@ -23,12 +23,6 @@ import (
 )
 
 var Module = fx.Options(fx.Provide(newServer), fx.Invoke(func(*Server) {}))
-
-// Match the standalone connector's client identity for calls from this mount.
-const (
-	clientName    = "temporal-nexus-connector-inbound-http"
-	clientVersion = "0.1.0"
-)
 
 // Server distinguishes the Standalone Nexus listener from the shared HTTP server.
 type Server struct {
@@ -62,25 +56,25 @@ func newServer(p params) (*Server, error) {
 		namespace := connector.Namespace
 		conn, err := p.Clients.ConnFor(namespace)
 		if err != nil {
-			return nil, fmt.Errorf("Nexus connector %q: %w", connector.Name, err)
+			return nil, fmt.Errorf("nexus connector %q: %w", connector.Name, err)
 		}
-		handler, err := nexushttp.NewHandler(workflowservice.NewWorkflowServiceClient(conn), nexushttp.Options{
-			Namespace:          namespace,
-			Identity:           connector.Identity,
-			MaxRequestBodySize: int64(connector.MaxRequestBodySize),
-		})
+		options := nexushandler.Options{Namespace: namespace, Identity: connector.Identity}
+		if connector.MaxRequestBodySize != 0 {
+			options.MaxRequestBodySize = nexushandler.MaxRequestBodySize(connector.MaxRequestBodySize)
+		}
+		handler, err := nexushandler.New(workflowservice.NewWorkflowServiceClient(conn), options)
 		if err != nil {
-			return nil, fmt.Errorf("Nexus connector %q: %w", connector.Name, err)
+			return nil, fmt.Errorf("nexus connector %q: %w", connector.Name, err)
 		}
 		authenticator, err := auth.For(connector.Auth, p.Extensions)
 		if err != nil {
-			return nil, fmt.Errorf("Nexus connector %q: %w", connector.Name, err)
+			return nil, fmt.Errorf("nexus connector %q: %w", connector.Name, err)
 		}
 
 		bounded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := rpc.WithOutgoing(r.Context(), func(md metadata.MD) {
-				md.Set("client-name", clientName)
-				md.Set("client-version", clientVersion)
+				md.Set("client-name", nexushandler.ClientName)
+				md.Set("client-version", nexushandler.ClientVersion)
 			})
 			ctx, release := conn.OpenResponse(ctx)
 			defer release()
