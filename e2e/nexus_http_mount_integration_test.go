@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -60,7 +59,8 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	defaultPolicy := config.KeyPolicy{URI: testingKeyURIOf(t, 42), Duration: time.Hour}
+	callerPolicy := config.KeyPolicy{URI: testingKeyURIOf(t, 42), Duration: time.Hour}
+	handlerPolicy := config.KeyPolicy{URI: testingKeyURIOf(t, 43), Duration: time.Hour}
 	endpoints := []struct {
 		name   string
 		policy config.KeyPolicy
@@ -96,7 +96,8 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 			}},
 			Encryption: config.Encryption{
 				Enabled: true, Failures: true, NamespaceBinding: config.NamespaceBindingStrict,
-				Default: &defaultPolicy, NexusEndpoints: keys,
+				Default: &callerPolicy, Overrides: map[string]config.KeyPolicy{handlerNS: handlerPolicy},
+				NexusEndpoints: keys,
 			},
 		}
 	}
@@ -115,7 +116,9 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 				switch method {
 				case workflowservice.WorkflowService_RespondNexusTaskCompleted_FullMethodName,
 					workflowservice.WorkflowService_RespondNexusTaskFailed_FullMethodName,
-					workflowservice.WorkflowService_RespondWorkflowTaskCompleted_FullMethodName:
+					workflowservice.WorkflowService_RespondWorkflowTaskCompleted_FullMethodName,
+					workflowservice.WorkflowService_RespondActivityTaskCompleted_FullMethodName,
+					workflowservice.WorkflowService_RespondActivityTaskFailed_FullMethodName:
 					return readerProxy.Conn().Invoke(ctx, method, req, reply, opts...)
 				default:
 					return invoke(ctx, method, req, reply, cc, opts...)
@@ -125,6 +128,24 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(handler.Close)
+	releaseActivity := make(chan struct{})
+	standaloneActivity := func(ctx context.Context, in mountedHTTPInput) (string, error) {
+		select {
+		case <-releaseActivity:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		if in.Fail {
+			return "", temporal.NewNonRetryableApplicationError("backing activity test failure", "activity", nil, in.Value)
+		}
+		return in.Value, nil
+	}
+	updateOptions := func(in mountedHTTPInput) client.UpdateWorkflowOptions {
+		return client.UpdateWorkflowOptions{
+			WorkflowID: in.Value, UpdateID: in.Value, UpdateName: mountedHTTPUpdateName,
+			Args: []any{in}, WaitForStage: client.WorkflowUpdateStageAccepted,
+		}
+	}
 	svc := nexus.NewService(serviceName)
 	require.NoError(t, svc.Register(
 		nexus.NewSyncOperation("echo", func(_ context.Context, in mountedHTTPInput, _ nexus.StartOperationOptions) (string, error) {
@@ -140,10 +161,38 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 			func(_ context.Context, in mountedHTTPInput, _ nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
 				return client.StartWorkflowOptions{ID: in.Value}, nil
 			}),
+		temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[mountedHTTPInput, string]{
+			Name: "update",
+			Start: func(ctx context.Context, nc temporalnexus.NexusClient, in mountedHTTPInput, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+				return temporalnexus.StartUpdateWorkflow[string](ctx, nc, updateOptions(in))
+			},
+		}),
+		temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[mountedHTTPInput, string]{
+			Name: "update-with-start",
+			Start: func(ctx context.Context, nc temporalnexus.NexusClient, in mountedHTTPInput, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+				start := nc.NewWithStartWorkflowOperation(client.StartWorkflowOptions{
+					ID: in.Value, WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+				}, mountedHTTPUpdateWorkflow)
+				return temporalnexus.StartUpdateWithStartWorkflow[string](ctx, nc, client.UpdateWithStartWorkflowOptions{
+					StartWorkflowOperation: start, UpdateOptions: updateOptions(in),
+				})
+			},
+		}),
+		temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[mountedHTTPInput, string]{
+			Name: "activity",
+			Start: func(ctx context.Context, nc temporalnexus.NexusClient, in mountedHTTPInput, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+				return temporalnexus.StartActivity(ctx, nc, client.StartActivityOptions{
+					ID: in.Value, StartToCloseTimeout: time.Minute,
+					RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1},
+				}, standaloneActivity, in)
+			},
+		}),
 	))
 	w := worker.New(handler, queue, worker.Options{})
 	w.RegisterNexusService(svc)
 	w.RegisterWorkflow(mountedHTTPWorkflow)
+	w.RegisterWorkflow(mountedHTTPUpdateWorkflow)
+	w.RegisterActivity(standaloneActivity)
 	require.NoError(t, w.Start())
 	t.Cleanup(w.Stop)
 
@@ -200,26 +249,35 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 		}
 	})
 
-	assertSealed := func(t *testing.T, payload *commonpb.Payload, ns string, key config.KeyPolicy) {
-		t.Helper()
-		require.Equal(t, codec.EncryptionEncoding, string(payload.GetMetadata()[codec.MetadataEncoding]))
-		require.Equal(t, "base64key://"+key.URI.Host, string(payload.GetMetadata()[codec.MetadataEncryptionKeyID]))
-		require.Equal(t, ns, string(payload.GetMetadata()[codec.MetadataEncryptionNamespace]))
-	}
-
 	for _, endpoint := range endpoints {
 		for _, scenario := range []struct {
-			name, operation string
-			fail            bool
+			name, operation  string
+			fail             bool
+			prestartWorkflow bool
 		}{
-			{"sync-success", "echo", false},
-			{"sync-operation-failure", "echo", true},
-			{"sync-handler-failure", "handler-failure", true},
-			{"workflow-success", "workflow", false},
-			{"workflow-failure", "workflow", true},
+			{name: "sync-success", operation: "echo"},
+			{name: "sync-operation-failure", operation: "echo", fail: true},
+			{name: "sync-handler-failure", operation: "handler-failure", fail: true},
+			{name: "workflow-success", operation: "workflow"},
+			{name: "workflow-failure", operation: "workflow", fail: true},
+			{name: "update-success", operation: "update", prestartWorkflow: true},
+			{name: "update-failure", operation: "update", fail: true, prestartWorkflow: true},
+			{name: "update-with-start-new-success", operation: "update-with-start"},
+			{name: "update-with-start-new-failure", operation: "update-with-start", fail: true},
+			{name: "update-with-start-existing-success", operation: "update-with-start", prestartWorkflow: true},
+			{name: "update-with-start-existing-failure", operation: "update-with-start", fail: true, prestartWorkflow: true},
+			{name: "activity-success", operation: "activity"},
+			{name: "activity-failure", operation: "activity", fail: true},
 		} {
 			t.Run(endpoint.name+"/"+scenario.name, func(t *testing.T) {
 				id := uuid.NewString()
+				var prestartedRunID string
+				if scenario.prestartWorkflow {
+					run, err := handler.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, mountedHTTPUpdateWorkflow)
+					require.NoError(t, err)
+					prestartedRunID = run.GetRunID()
+					require.NotEmpty(t, prestartedRunID)
+				}
 				startBody := map[string]any{
 					"endpoint": endpoint.name, "service": serviceName, "operation": scenario.operation,
 					"input": mountedHTTPInput{Value: id, Fail: scenario.fail}, "scheduleToCloseTimeout": "45s",
@@ -245,36 +303,36 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 					return call(t, http.MethodGet, path, nil, token, status)
 				}
 
-				if scenario.operation == "workflow" {
+				switch scenario.operation {
+				case "workflow", "update", "update-with-start", "activity":
 					polling := call(t, http.MethodGet, path+"/poll"+query+"&waitStage=NEXUS_OPERATION_WAIT_STAGE_STARTED", nil, token, http.StatusOK)
 					polled := new(workflowservice.PollNexusOperationExecutionResponse)
 					require.NoError(t, protojson.Unmarshal(polling, polled))
 					require.Equal(t, enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED, polled.GetWaitStage())
 					require.NotEmpty(t, polled.GetOperationToken())
 					require.Nil(t, polled.GetOutcome())
+				}
+				switch scenario.operation {
+				case "workflow":
 					require.NoError(t, handler.SignalWorkflow(ctx, id, "", "release", scenario.fail))
 					freshProxy := dataplanetest.Start(t, makeConfig(recoveryToken))
 					readOutcome = func(path string, status int) []byte {
 						return readNexusFromFreshCaller(t, freshProxy.NexusHTTPAddr(), path, recoveryToken, status)
 					}
 					t.Log("killed the Start caller while the operation was pending, read via another caller and a fresh proxy")
+				case "update", "update-with-start":
+					require.NoError(t, handler.SignalWorkflow(ctx, id, prestartedRunID, "release", true))
+				case "activity":
+					select {
+					case releaseActivity <- struct{}{}:
+					case <-ctx.Done():
+						t.Fatal("timed out waiting for the backing Activity", ctx.Err())
+					}
 				}
 
 				if scenario.fail {
 					failure := readOutcome(path+"/poll"+query, http.StatusFailedDependency)
-					var nexusFailure nexus.Failure
-					require.NoError(t, json.Unmarshal(failure, &nexusFailure))
-					var details *commonpb.Payloads
-					for cause := &nexusFailure; cause != nil && details == nil; cause = cause.Cause {
-						if cause.Metadata["type"] == "temporal.api.failure.v1.Failure" {
-							item := new(failurepb.Failure)
-							require.NoError(t, protojson.Unmarshal(cause.Details, item))
-							details = item.GetApplicationFailureInfo().GetDetails()
-						}
-					}
-					var decoded string
-					require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(details, &decoded))
-					require.Equal(t, id, decoded, "HTTP failure includes decoded application details")
+					assertHTTPNexusFailureDetail(t, failure, id)
 					require.NotContains(t, string(failure), "Encoded failure")
 				} else {
 					result := readOutcome(path+"/poll"+query, http.StatusOK)
@@ -294,7 +352,7 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 				require.Equal(t, mountedHTTPInput{Value: id, Fail: scenario.fail}, decodedInput)
 				require.Equal(t, endpoint.name, described.GetInfo().GetEndpoint())
 				if scenario.fail {
-					require.NotNil(t, described.GetFailure())
+					requirePlainNexusDetail(t, described.GetFailure(), id)
 				} else {
 					var decoded string
 					require.NoError(t, converter.GetDefaultDataConverter().FromPayload(described.GetResult(), &decoded))
@@ -305,15 +363,15 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 					Namespace: callerNS, OperationId: id, RunId: started.GetRunId(), IncludeInput: true, IncludeOutcome: true,
 				})
 				require.NoError(t, err)
-				assertSealed(t, raw.GetInput(), callerNS, endpoint.policy)
+				requireSealedBy(t, raw.GetInput(), callerNS, endpoint.policy)
 				if scenario.fail {
 					var encoded *commonpb.Payload
 					for failure := raw.GetFailure(); failure != nil && encoded == nil; failure = failure.GetCause() {
 						encoded = failure.GetEncodedAttributes()
 					}
-					assertSealed(t, encoded, handlerNS, endpoint.policy)
+					requireSealedBy(t, encoded, handlerNS, endpoint.policy)
 				} else {
-					assertSealed(t, raw.GetResult(), handlerNS, endpoint.policy)
+					requireSealedBy(t, raw.GetResult(), handlerNS, endpoint.policy)
 					require.NotEqual(t, raw.GetInput().GetMetadata()[codec.MetadataEncryptionDEK], raw.GetResult().GetMetadata()[codec.MetadataEncryptionDEK])
 				}
 				if scenario.operation == "workflow" {
@@ -323,7 +381,18 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 					require.NoError(t, err)
 					workflowStart := history.GetHistory().GetEvents()[0].GetWorkflowExecutionStartedEventAttributes()
 					require.Equal(t, endpoint.name, workflowStart.GetPropagatedNexusSerializationContext().GetEndpoint())
-					assertSealed(t, workflowStart.GetInput().GetPayloads()[0], handlerNS, defaultPolicy)
+					requireSealedBy(t, workflowStart.GetInput().GetPayloads()[0], handlerNS, handlerPolicy)
+				}
+				if scenario.operation == "update" || scenario.operation == "update-with-start" {
+					description, err := direct.WorkflowService().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+						Namespace: handlerNS, Execution: &commonpb.WorkflowExecution{WorkflowId: id},
+					})
+					require.NoError(t, err)
+					info := description.GetWorkflowExecutionInfo()
+					require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, info.GetStatus(), "the Update completes the Nexus operation while the Workflow is still running")
+					if prestartedRunID != "" {
+						require.Equal(t, prestartedRunID, info.GetExecution().GetRunId(), "the Update must use the existing Workflow run")
+					}
 				}
 			})
 		}
@@ -333,6 +402,22 @@ func TestNexusHTTPMountAcrossNamespaces(t *testing.T) {
 type mountedHTTPInput struct {
 	Value string
 	Fail  bool
+}
+
+const mountedHTTPUpdateName = "echo"
+
+func mountedHTTPUpdateWorkflow(ctx workflow.Context) error {
+	if err := workflow.SetUpdateHandler(ctx, mountedHTTPUpdateName, func(ctx workflow.Context, in mountedHTTPInput) (string, error) {
+		var release bool
+		workflow.GetSignalChannel(ctx, "release").Receive(ctx, &release)
+		if in.Fail {
+			return "", temporal.NewNonRetryableApplicationError("backing update test failure", "update", nil, in.Value)
+		}
+		return in.Value, nil
+	}); err != nil {
+		return err
+	}
+	return workflow.Await(ctx, func() bool { return false })
 }
 
 func mountedHTTPWorkflow(ctx workflow.Context, in mountedHTTPInput) (string, error) {
