@@ -21,7 +21,7 @@ require (
 	go.temporal.io/api v1.63.5
 	go.temporal.io/cloud-sdk v0.24.0
 	go.uber.org/fx v1.24.0
-	gocloud.dev v0.49.0
+	gocloud.dev v0.50.0
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sync v0.25.0
 	google.golang.org/grpc v1.85.0
