@@ -155,7 +155,12 @@ func TestNexusExternalHTTPCompletionEndpointKeys(t *testing.T) {
 			}
 			return temporalnexus.OnCompleteResponse{}, nil
 		})))
-	targetWorker := worker.New(callbackClient, callbackQueue, worker.Options{MaxConcurrentNexusTaskExecutionSize: 1})
+	targetWorker := worker.New(callbackClient, callbackQueue, worker.Options{
+		MaxConcurrentNexusTaskExecutionSize: 1,
+		NexusCompletionSourceOperations: []worker.NexusCompletionSourceOperation{
+			{Service: callbackService, Operation: callbackOperation},
+		},
+	})
 	targetWorker.RegisterNexusService(targetService)
 	require.NoError(t, targetWorker.Start())
 	t.Cleanup(targetWorker.Stop)
@@ -174,11 +179,13 @@ func TestNexusExternalHTTPCompletionEndpointKeys(t *testing.T) {
 			t.Run(endpoint+"/"+scenario.name, func(t *testing.T) {
 				id := uuid.NewString()
 				sourceData, outcome := "callback data "+id, "provider outcome "+id
+				sourcePayload, err := plain.ToPayload(sourceData)
+				require.NoError(t, err)
 				receipt := runNexusRecoveryCaller(t, recoveryCallerRequest{Hold: true, Start: &recoverySDKStart{
 					Address: producerProxy.Addr(), Namespace: callerNS, Endpoint: endpoint, Service: sourceService,
 					Operation: sourceOperation, ID: id, Input: id,
 					Callback: client.NexusCompletionCallback{TaskQueue: callbackQueue, Service: callbackService,
-						Operation: callbackOperation, SourceContext: sourceData},
+						Operation: callbackOperation, SourceContext: sourcePayload},
 				}})
 				runID := receipt.RunID
 				require.NotEmpty(t, runID)

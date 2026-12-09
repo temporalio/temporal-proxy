@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,7 +24,6 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
-	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -62,6 +60,7 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 				callbackService   = "callback-target-service"
 				callbackOperation = "complete"
 				rawOperation      = "complete-raw"
+				legacyOperation   = "complete-legacy"
 			)
 			suffix := uuid.NewString()[:8]
 			callerNS, handlerNS := "callback-caller-"+suffix, "callback-handler-"+suffix
@@ -108,24 +107,10 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 
 			caller, handler := dial(address, callerNS), dial(address, handlerNS)
 			source := nexus.NewService(sourceService)
-			admitted, release := make(chan struct{}), make(chan struct{})
 			echo := func(_ context.Context, in string, _ nexus.StartOperationOptions) (string, error) { return in, nil }
 			require.NoError(t, source.Register(
 				nexus.NewSyncOperation("echo", echo),
 				nexus.NewSyncOperation("legacy", echo),
-				nexus.NewSyncOperation("rollout-delayed", func(ctx context.Context, in string, _ nexus.StartOperationOptions) (string, error) {
-					select {
-					case admitted <- struct{}{}:
-					case <-ctx.Done():
-						return "", ctx.Err()
-					}
-					select {
-					case <-release:
-						return in, nil
-					case <-ctx.Done():
-						return "", ctx.Err()
-					}
-				}),
 				nexus.NewSyncOperation("fail", func(_ context.Context, in string, _ nexus.StartOperationOptions) (string, error) {
 					return "", &nexus.OperationError{State: nexus.OperationStateFailed, Cause: temporal.NewNonRetryableApplicationError("source failed", "source", nil, in)}
 				}),
@@ -136,46 +121,35 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 			t.Cleanup(sourceWorker.Stop)
 
 			if transport == "previous-proxy-strict" {
-				for _, envelope := range []string{"legacy", "callback-target"} {
-					t.Run(envelope, func(t *testing.T) {
-						includeSource := envelope == "callback-target"
-						if includeSource {
-							if os.Getenv("NEXUS_CONTEXT_CALLBACK_TARGET") == "0" {
-								t.Skip("new-mode registration disabled")
-							}
-						}
-						id := uuid.NewString()
-						queue := "callback-target-strict-" + envelope
-						plain := converter.GetDefaultDataConverter()
-						input, err := plain.ToPayload(id)
-						require.NoError(t, err)
-						opaque, err := plain.ToPayload("caller data")
-						require.NoError(t, err)
-						started, err := caller.WorkflowService().StartNexusOperationExecution(ctx, &workflowservice.StartNexusOperationExecutionRequest{
-							Namespace: callerNS, OperationId: id, RequestId: uuid.NewString(), Endpoint: endpoint, Service: sourceService, Operation: "legacy", Input: input,
-							CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_NexusHandler_{NexusHandler: &commonpb.Callback_NexusHandler{
-								TaskQueueName: queue, Service: callbackService, Operation: callbackOperation, SourceContext: opaque, IncludeCompletionSource: includeSource,
-							}}}},
-						})
-						require.NoError(t, err)
-						pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-						defer cancel()
-						reply, err := caller.WorkflowService().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
-							Namespace: callerNS, Identity: "previous-proxy-probe", TaskQueue: &taskqueuepb.TaskQueue{Name: queue},
-						})
-						require.ErrorContains(t, err, "message is bound to a different namespace")
-						require.Nil(t, reply)
-						t.Logf("previous proxy rejected %s callback poll before task delivery: %v", envelope, err)
-						described, err := admin.WorkflowService().DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{
-							Namespace: callerNS, OperationId: id, RunId: started.GetRunId(), IncludeOutcome: true,
-						})
-						require.NoError(t, err)
-						require.NotNil(t, described.GetResult())
-						require.Equal(t, handlerNS, string(described.GetResult().GetMetadata()[codec.MetadataEncryptionNamespace]))
-						require.Len(t, described.GetCompletionCallbacks(), 1)
-						require.Equal(t, includeSource, described.GetCompletionCallbacks()[0].GetInfo().GetCallback().GetNexusHandler().GetIncludeCompletionSource())
-					})
-				}
+				id := uuid.NewString()
+				queue := "callback-target-strict"
+				plain := converter.GetDefaultDataConverter()
+				input, err := plain.ToPayload(id)
+				require.NoError(t, err)
+				opaque, err := plain.ToPayload("caller data")
+				require.NoError(t, err)
+				started, err := caller.WorkflowService().StartNexusOperationExecution(ctx, &workflowservice.StartNexusOperationExecutionRequest{
+					Namespace: callerNS, OperationId: id, RequestId: uuid.NewString(), Endpoint: endpoint, Service: sourceService, Operation: "legacy", Input: input,
+					CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_NexusHandler_{NexusHandler: &commonpb.Callback_NexusHandler{
+						TaskQueueName: queue, Service: callbackService, Operation: callbackOperation, SourceContext: opaque,
+					}}}},
+				})
+				require.NoError(t, err)
+				pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				reply, err := caller.WorkflowService().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
+					Namespace: callerNS, Identity: "previous-proxy-probe", TaskQueue: &taskqueuepb.TaskQueue{Name: queue},
+				})
+				require.ErrorContains(t, err, "message is bound to a different namespace")
+				require.Nil(t, reply)
+				t.Logf("previous proxy rejected callback poll before task delivery: %v", err)
+				described, err := admin.WorkflowService().DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{
+					Namespace: callerNS, OperationId: id, RunId: started.GetRunId(), IncludeOutcome: true,
+				})
+				require.NoError(t, err)
+				require.NotNil(t, described.GetResult())
+				require.Equal(t, handlerNS, string(described.GetResult().GetMetadata()[codec.MetadataEncryptionNamespace]))
+				require.Len(t, described.GetCompletionCallbacks(), 1)
 				return
 			}
 
@@ -186,15 +160,17 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 			observations := make(chan observed, 16)
 			var retries atomic.Int32
 			target := nexus.NewService(callbackService)
-			require.NoError(t, target.Register(nexus.NewSyncOperation(callbackOperation,
-				func(ctx context.Context, in temporalnexus.OnCompleteRequest[string, string], options nexus.StartOperationOptions) (*temporalnexus.OnCompleteResponse, error) {
-					observations <- observed{namespace: temporalnexus.GetOperationInfo(ctx).Namespace, requestID: options.RequestID, request: in}
-					if in.SourceContext != nil && *in.SourceContext == "retry" && retries.Add(1) == 1 {
-						return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeUnavailable, "retry the callback")
-					}
-					return &temporalnexus.OnCompleteResponse{}, nil
-				},
-			)))
+			observe := func(ctx context.Context, in temporalnexus.OnCompleteRequest[string, string], options nexus.StartOperationOptions) (*temporalnexus.OnCompleteResponse, error) {
+				observations <- observed{namespace: temporalnexus.GetOperationInfo(ctx).Namespace, requestID: options.RequestID, request: in}
+				if in.SourceContext != nil && *in.SourceContext == "retry" && retries.Add(1) == 1 {
+					return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeUnavailable, "retry the callback")
+				}
+				return &temporalnexus.OnCompleteResponse{}, nil
+			}
+			require.NoError(t, target.Register(
+				nexus.NewSyncOperation(callbackOperation, observe),
+				nexus.NewSyncOperation(legacyOperation, observe),
+			))
 			rawObservations := make(chan temporalnexus.OnCompleteRequest[converter.RawValue, converter.RawValue], 1)
 			require.NoError(t, target.Register(nexus.NewSyncOperation(rawOperation,
 				func(_ context.Context, in temporalnexus.OnCompleteRequest[converter.RawValue, converter.RawValue], _ nexus.StartOperationOptions) (temporalnexus.OnCompleteResponse, error) {
@@ -202,11 +178,15 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 					return temporalnexus.OnCompleteResponse{}, nil
 				},
 			)))
-			targetWorker := worker.New(caller, callbackQueue, worker.Options{})
+			targetWorker := worker.New(caller, callbackQueue, worker.Options{
+				NexusCompletionSourceOperations: []worker.NexusCompletionSourceOperation{
+					{Service: callbackService, Operation: callbackOperation},
+					{Service: callbackService, Operation: rawOperation},
+				},
+			})
 			targetWorker.RegisterNexusService(target)
 			require.NoError(t, targetWorker.Start())
-			stopTarget := sync.OnceFunc(targetWorker.Stop)
-			t.Cleanup(stopTarget)
+			t.Cleanup(targetWorker.Stop)
 			next := func(t *testing.T) observed {
 				t.Helper()
 				select {
@@ -248,17 +228,20 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 
 			nc, err := caller.NewNexusClient(client.NexusClientOptions{Endpoint: endpoint, Service: sourceService})
 			require.NoError(t, err)
-			targetEnabled := os.Getenv("NEXUS_CONTEXT_CALLBACK_TARGET") != "0"
 			previousServer := os.Getenv("NEXUS_CONTEXT_EXPECT_PREVIOUS_SERVER") == "1"
-			if !targetEnabled && os.Getenv("NEXUS_CONTEXT_EXPECT_GATE") == "1" {
-				_, err := nc.ExecuteOperation(ctx, "echo", "must be rejected", client.StartNexusOperationOptions{
-					ID: uuid.NewString(), CompletionCallbacks: []client.NexusCompletionCallback{{
-						TaskQueue: callbackQueue, Service: callbackService, Operation: callbackOperation, SourceContext: "gate",
-					}},
+			encodeCallerData := func(t *testing.T, operation string, value any) *commonpb.Payload {
+				t.Helper()
+				if value == nil {
+					return nil
+				}
+				targetDC := converter.WithDataConverterSerializationContext(dc, converter.NexusSerializationContext{
+					Service: callbackService, Operation: operation,
 				})
-				require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
+				payload, err := targetDC.ToPayload(value)
+				require.NoError(t, err)
+				return payload
 			}
-			if targetEnabled {
+			if !previousServer {
 				for _, tc := range []struct {
 					name, operation string
 					source          any
@@ -270,9 +253,10 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						id := uuid.NewString()
+						sourcePayload := encodeCallerData(t, callbackOperation, tc.source)
 						handle, err := nc.ExecuteOperation(ctx, tc.operation, id, client.StartNexusOperationOptions{
 							ID: id, CompletionCallbacks: []client.NexusCompletionCallback{{
-								TaskQueue: callbackQueue, Service: callbackService, Operation: callbackOperation, SourceContext: tc.source,
+								TaskQueue: callbackQueue, Service: callbackService, Operation: callbackOperation, SourceContext: sourcePayload,
 							}},
 						})
 						require.NoError(t, err)
@@ -308,9 +292,10 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 						}
 						info, described := completed(t, id, handle.GetRunID())
 						stored := info.GetCallback().GetNexusHandler()
-						require.True(t, stored.GetIncludeCompletionSource())
 						if transport == "proxy" && tc.source != nil {
 							assertSealed(t, stored.GetSourceContext(), callerNS, defaultKey)
+						} else {
+							require.True(t, proto.Equal(sourcePayload, stored.GetSourceContext()))
 						}
 						if transport == "proxy" && tc.operation == "echo" {
 							assertSealed(t, described.GetResult(), handlerNS, endpointKey)
@@ -321,7 +306,7 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 					id := uuid.NewString()
 					handle, err := nc.ExecuteOperation(ctx, "echo", id, client.StartNexusOperationOptions{
 						ID: id, CompletionCallbacks: []client.NexusCompletionCallback{{
-							TaskQueue: callbackQueue, Service: callbackService, Operation: rawOperation, SourceContext: "raw opaque data",
+							TaskQueue: callbackQueue, Service: callbackService, Operation: rawOperation, SourceContext: encodeCallerData(t, rawOperation, "raw opaque data"),
 						}},
 					})
 					require.NoError(t, err)
@@ -344,7 +329,7 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 				})
 			}
 
-			startLegacy := func(t *testing.T, queue string) (id, runID string) {
+			startLegacy := func(t *testing.T, queue, operation string) (id, runID string) {
 				t.Helper()
 				plain := converter.GetDefaultDataConverter()
 				id = uuid.NewString()
@@ -355,22 +340,38 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 				started, err := caller.WorkflowService().StartNexusOperationExecution(ctx, &workflowservice.StartNexusOperationExecutionRequest{
 					Namespace: callerNS, OperationId: id, RequestId: uuid.NewString(), Endpoint: endpoint, Service: sourceService, Operation: "legacy", Input: input,
 					CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_NexusHandler_{NexusHandler: &commonpb.Callback_NexusHandler{
-						TaskQueueName: queue, Service: callbackService, Operation: callbackOperation, SourceContext: contextPayload,
+						TaskQueueName: queue, Service: callbackService, Operation: operation, SourceContext: contextPayload,
 					}}}},
 				})
 				require.NoError(t, err)
 				return id, started.GetRunId()
 			}
 			t.Run("legacy-envelope", func(t *testing.T) {
-				id, runID := startLegacy(t, callbackQueue)
+				id, runID := startLegacy(t, callbackQueue, legacyOperation)
 				got := next(t).request
-				require.Nil(t, got.Source)
+				if previousServer {
+					require.Nil(t, got.Source)
+				} else {
+					require.NotNil(t, got.Source)
+				}
 				require.NotNil(t, got.SourceContext)
 				require.Equal(t, "legacy opaque data", *got.SourceContext)
 				require.Equal(t, temporalnexus.OnCompleteRequestResultSuccess[string]{Value: id}, got.Result)
-				info, _ := completed(t, id, runID)
-				require.False(t, info.GetCallback().GetNexusHandler().GetIncludeCompletionSource())
+				completed(t, id, runID)
 			})
+			if previousServer {
+				t.Run("source-aware-rejects-missing-descriptor", func(t *testing.T) {
+					id, runID := startLegacy(t, callbackQueue, callbackOperation)
+					info, _ := callbackState(t, id, runID, enumspb.CALLBACK_STATE_FAILED)
+					failure := info.GetLastAttemptFailure()
+					require.Contains(t, failure.GetMessage(), "BAD_REQUEST")
+					require.True(t, failure.GetApplicationFailureInfo().GetNonRetryable())
+					if transport == "direct" {
+						require.Contains(t, failure.GetMessage(), "requires the original Nexus endpoint")
+					}
+					require.Empty(t, observations, "the application callback must not run")
+				})
+			}
 			if bin := os.Getenv("NEXUS_CONTEXT_PREVIOUS_WORKER_BIN"); bin != "" {
 				startOldWorker := func(t *testing.T, queue string) func() string {
 					t.Helper()
@@ -385,16 +386,15 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 				t.Run("previous-worker", func(t *testing.T) {
 					const queue = "callback-target-previous"
 					readOutput := startOldWorker(t, queue)
-					id, runID := startLegacy(t, queue)
+					id, runID := startLegacy(t, queue, callbackOperation)
 					completed(t, id, runID)
-					require.Contains(t, readOutput(), "descriptor=false mode=false sourceDecoded=true resultDecoded=true")
-					if !targetEnabled && !previousServer {
-						return
-					}
+					require.Contains(t, readOutput(), fmt.Sprintf("descriptor=%t mode=false sourceDecoded=true resultDecoded=true", !previousServer))
 					id = uuid.NewString()
+					sourcePayload, err := converter.GetDefaultDataConverter().ToPayload("legacy opaque data")
+					require.NoError(t, err)
 					handle, err := nc.ExecuteOperation(ctx, "echo", id, client.StartNexusOperationOptions{
 						ID: id, CompletionCallbacks: []client.NexusCompletionCallback{{
-							TaskQueue: queue, Service: callbackService, Operation: callbackOperation, SourceContext: "target encoded",
+							TaskQueue: queue, Service: callbackService, Operation: callbackOperation, SourceContext: sourcePayload,
 						}},
 					})
 					require.NoError(t, err)
@@ -403,81 +403,12 @@ func TestNexusWorkerCallbackContextsAcrossNamespaces(t *testing.T) {
 					require.Equal(t, id, result)
 					info, _ := callbackState(t, id, handle.GetRunID(), enumspb.CALLBACK_STATE_FAILED)
 					require.EqualValues(t, 1, info.GetAttempt())
-					if previousServer {
-						require.Contains(t, readOutput(), "descriptor=false mode=false sourceDecoded=false resultDecoded=false")
-						t.Log("previous Server accepted the registration and delivered a legacy envelope for the protected payloads")
-					} else {
-						require.Contains(t, readOutput(), "descriptor=true mode=false sourceDecoded=false resultDecoded=false")
-						t.Log("previous worker received the completion source and could decode neither protected payload")
-					}
+					require.Contains(t, readOutput(), fmt.Sprintf("descriptor=%t mode=false sourceDecoded=true resultDecoded=false", !previousServer))
 					require.Equal(t, 2, strings.Count(readOutput(), "callback probe:"))
 				})
-				if os.Getenv("NEXUS_CONTEXT_TEST_ROLLBACK") == "1" && transport == "proxy" {
-					t.Run("rollback-drain", func(t *testing.T) {
-						require.True(t, targetEnabled)
-						id := uuid.NewString()
-						options := client.StartNexusOperationOptions{ID: id, CompletionCallbacks: []client.NexusCompletionCallback{{
-							TaskQueue: callbackQueue, Service: callbackService, Operation: callbackOperation, SourceContext: "registered before rollback",
-						}}}
-						handle, err := nc.ExecuteOperation(ctx, "rollout-delayed", id, options)
-						require.NoError(t, err)
-						select {
-						case <-admitted:
-						case <-time.After(5 * time.Second):
-							t.Fatal("operation did not reach source worker")
-						}
-
-						disableCallbackTargetEncoding(t, callerNS)
-						// The missing queue makes the probe invalid even before the gate closes.
-						require.EventuallyWithT(t, func(check *assert.CollectT) {
-							_, err := caller.WorkflowService().StartNexusOperationExecution(ctx, &workflowservice.StartNexusOperationExecutionRequest{
-								Namespace: callerNS, OperationId: uuid.NewString(), RequestId: uuid.NewString(), Endpoint: endpoint, Service: sourceService, Operation: "echo",
-								CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_NexusHandler_{NexusHandler: &commonpb.Callback_NexusHandler{
-									Service: callbackService, Operation: callbackOperation,
-									IncludeCompletionSource: true,
-								}}}},
-							})
-							require.ErrorAs(check, err, new(*serviceerror.FailedPrecondition))
-						}, 12*time.Second, 100*time.Millisecond)
-						options.ID = uuid.NewString()
-						_, err = nc.ExecuteOperation(ctx, "echo", "blocked after rollback", options)
-						require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
-						t.Log("new-mode registration rejected after the caller Namespace gate closed")
-
-						close(release)
-						got := next(t).request
-						require.NotNil(t, got.Source)
-						require.NotNil(t, got.SourceContext)
-						require.Equal(t, "registered before rollback", *got.SourceContext)
-						require.Equal(t, temporalnexus.OnCompleteRequestResultSuccess[string]{Value: id}, got.Result)
-						completed(t, id, handle.GetRunID())
-						t.Log("previously registered callback completed after the gate closed")
-
-						stopTarget()
-						readOutput := startOldWorker(t, callbackQueue)
-						legacyID, runID := startLegacy(t, callbackQueue)
-						completed(t, legacyID, runID)
-						require.Contains(t, readOutput(), "descriptor=false mode=false sourceDecoded=true resultDecoded=true")
-						t.Log("previous worker completed a legacy callback on the same queue after the drain")
-					})
-				}
 			}
 		})
 	}
-}
-
-func disableCallbackTargetEncoding(t *testing.T, namespace string) {
-	t.Helper()
-	path := os.Getenv("NEXUS_CONTEXT_DYNAMIC_CONFIG")
-	require.NotEmpty(t, path)
-	before, err := os.ReadFile(path)
-	require.NoError(t, err)
-	const setting = "nexusoperation.enableCallbackTargetEncoding:\n"
-	require.Contains(t, string(before), setting)
-	override := fmt.Sprintf("%s  - value: false\n    constraints:\n      namespace: %q\n", setting, namespace)
-	after := strings.Replace(string(before), setting, override, 1)
-	require.NoError(t, os.WriteFile(path+".next", []byte(after), 0600))
-	require.NoError(t, os.Rename(path+".next", path))
 }
 
 // This test codec authenticates the full selected context. It uses public test
@@ -488,9 +419,10 @@ const callbackTestEncoding = "binary/callback-context-test"
 
 func (callbackTestCodec) WithSerializationContext(sc converter.SerializationContext) converter.PayloadCodec {
 	switch sc := sc.(type) {
-	case converter.NexusCallbackSerializationContext:
-		return callbackTestCodec{key: fmt.Sprintf("callback:%q/%q/%q", sc.Namespace, sc.Service, sc.Operation)}
 	case converter.NexusSerializationContext:
+		if sc.Endpoint == "" && sc.Service == "callback-target-service" {
+			return callbackTestCodec{key: fmt.Sprintf("callback:%q/%q", sc.Service, sc.Operation)}
+		}
 		if sc.Endpoint != "" && sc.Operation != "legacy" {
 			return callbackTestCodec{key: fmt.Sprintf("source:%q/%q/%q", sc.Endpoint, sc.Service, sc.Operation)}
 		}
