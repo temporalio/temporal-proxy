@@ -10,7 +10,7 @@ toolchain go1.27.3
 replace go.temporal.io/proxy => ../
 
 require (
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/nexus-rpc/sdk-go v0.8.0
 	go.temporal.io/proxy v0.4.0
 	go.temporal.io/sdk v1.52.0
