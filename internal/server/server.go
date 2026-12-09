@@ -37,13 +37,9 @@ const (
 	minShutdownTimeout = 50 * time.Millisecond
 )
 
-// defaultKeepaliveEnforcement admits the keepalive pings Temporal SDKs send,
-// with the policy a Temporal Service frontend applies by default
-// (frontend.keepAliveMinTime and frontend.keepAlivePermitWithoutStream). The
-// SDKs ping every 30s, including when no call is open, and gRPC's own default
-// refuses both: it allows one ping every five minutes while a call is open and
-// one every two hours while none is, answering a faster ping with a GOAWAY that
-// closes the connection and the calls on it.
+// defaultKeepaliveEnforcement matches a Temporal Service frontend's defaults
+// (frontend.keepAliveMinTime, frontend.keepAlivePermitWithoutStream), so the
+// gateway admits the idle keepalive pings Temporal SDKs send every 30s.
 var defaultKeepaliveEnforcement = keepalive.EnforcementPolicy{
 	MinTime:             10 * time.Second,
 	PermitWithoutStream: true,
