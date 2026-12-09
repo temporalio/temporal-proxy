@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"go.temporal.io/proxy/internal/cloud"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/template"
 	"go.temporal.io/proxy/internal/transport/resolve"
 	"go.temporal.io/proxy/pkg/validation"
@@ -69,8 +70,8 @@ type (
 		Suffix    string             `yaml:"suffix"`
 		Overrides []NamespaceMapping `yaml:"overrides"`
 
-		localToRemote map[string]string
-		remoteToLocal map[string]string
+		compiled namespace.Rules
+		prepared bool
 	}
 
 	// NamespaceMapping is one explicit local/remote namespace pair, used to
@@ -87,7 +88,7 @@ type (
 // tls block, and a Cloud upstream must use Cloud namespace names.
 // A templated hostPort is parsed as a template and not checked as a literal
 // host:port; a static hostPort still is. A templated host or server name must
-// end in a literal domain.
+// end in a literal domain, and a templated port must not read request metadata.
 func (u *Upstream) Validate() error {
 	return validation.Validate(
 		"",
@@ -202,9 +203,8 @@ func (u *Upstream) compile() error {
 	}
 
 	u.hostTmpl, u.serverNameTmpl = host, serverName
-	u.Namespaces.Rules.compile()
 
-	return nil
+	return u.Namespaces.Rules.compile()
 }
 
 // reset drops the upstream's derived state.
@@ -236,8 +236,10 @@ func (u *Upstream) parseTemplates() (host, serverName *template.Template[templat
 
 // templateDomainRule requires a templated hostPort or TLS server name to end
 // its host in a literal domain, so templates only choose labels within a
-// configured domain (or, for hostPort, the port). Templates that fail to
-// parse are already reported by parseTemplates.
+// configured domain (or, for hostPort, the port). It also rejects a templated
+// port that reads request metadata, since a caller could then pick a new dial
+// target, and pooled connection, per request. Templates that fail to parse are
+// already reported by parseTemplates.
 func (u *Upstream) templateDomainRule() validation.Errors {
 	host, serverName, errs := u.parseTemplates()
 	if len(errs) > 0 {
@@ -246,8 +248,16 @@ func (u *Upstream) templateDomainRule() validation.Errors {
 
 	const msg = `must end its host in a literal domain when templated (e.g. "{{ .RemoteNamespace }}.tmprl.cloud:7233")`
 
-	if !endsInLiteralDomain(hostParts(host.Parts())) {
+	hostPart, portPart := splitHostPort(host.Parts())
+	if !endsInLiteralDomain(hostPart) {
 		errs = append(errs, validation.Error{Field: "hostPort", Message: msg})
+	}
+
+	if slices.ContainsFunc(portPart, readsMetadata) {
+		errs = append(errs, validation.Error{
+			Field:   "hostPort",
+			Message: "port must not be read from request metadata; use a literal port or one derived from the namespace",
+		})
 	}
 
 	if !endsInLiteralDomain(serverName.Parts()) {
@@ -299,20 +309,27 @@ func (ul UpstreamList) MaxResponseLimit() ByteSize {
 	return limit
 }
 
-// BindingRules returns the rules that derive the binding label for payloads
-// sealed or opened through u: those of the upstream its bindingLabelsFrom
-// names, or u's own when it names none. Validation guarantees the named
-// upstream exists.
-func (ul UpstreamList) BindingRules(u *Upstream) *NamespaceRules {
+// Binding returns u's namespace binding: its own rules for request names and,
+// for payload labels, the rules of the upstream its bindingLabelsFrom names, or
+// its own when it names none. Validation guarantees the named upstream exists.
+// Panics if the rules were never prepared by [Config.Prepare].
+func (ul UpstreamList) Binding(u *Upstream) namespace.Binding {
+	wire := &u.Namespaces.Rules
+	wire.mustBeCompiled()
+
+	label := wire
 	if from := u.Namespaces.BindingLabelsFrom; from != "" {
 		for i := range ul {
 			if ul[i].Name == from {
-				return &ul[i].Namespaces.Rules
+				label = &ul[i].Namespaces.Rules
+				break
 			}
 		}
 	}
 
-	return &u.Namespaces.Rules
+	label.mustBeCompiled()
+
+	return namespace.Binding{Upstream: u.Name, Wire: wire.compiled, Label: label.compiled}
 }
 
 // bindingLabelsRule requires every bindingLabelsFrom to name another upstream in
@@ -364,34 +381,6 @@ func (c *NamespaceConfig) Validate() error {
 	)
 }
 
-// Local returns the local namespace name that corresponds to remoteNS. If an
-// override matches it wins; otherwise the configured Prefix and Suffix are
-// stripped from remoteNS. Panics if the rules were never prepared by
-// [Config.Prepare].
-func (r *NamespaceRules) Local(remoteNS string) string {
-	r.mustBeCompiled()
-
-	if v, ok := r.remoteToLocal[remoteNS]; ok {
-		return v
-	}
-
-	return strings.TrimPrefix(strings.TrimSuffix(remoteNS, r.Suffix), r.Prefix)
-}
-
-// Remote returns the remote namespace name that corresponds to localNS. If an
-// override matches it wins; otherwise localNS is wrapped with the configured
-// Prefix and Suffix. Panics if the rules were never prepared by
-// [Config.Prepare].
-func (r *NamespaceRules) Remote(localNS string) string {
-	r.mustBeCompiled()
-
-	if v, ok := r.localToRemote[localNS]; ok {
-		return v
-	}
-
-	return fmt.Sprintf("%s%s%s", r.Prefix, localNS, r.Suffix)
-}
-
 // Validate checks that override entries are complete and that no local or
 // remote name is mapped more than once.
 func (r *NamespaceRules) Validate() error {
@@ -414,32 +403,32 @@ func (r *NamespaceRules) Validate() error {
 	return validation.Validate("", rules...)
 }
 
-// Configured reports whether the rules translate anything. When false the
-// prefix, suffix, and overrides are all empty and Remote and Local are identity,
-// so callers can skip installing translation entirely.
-func (r *NamespaceRules) Configured() bool {
-	return r.Prefix != "" || r.Suffix != "" || len(r.Overrides) > 0
-}
-
-// compile builds the override lookup maps from Overrides.
-func (r *NamespaceRules) compile() {
-	r.localToRemote = make(map[string]string, len(r.Overrides))
-	r.remoteToLocal = make(map[string]string, len(r.Overrides))
-	for _, m := range r.Overrides {
-		r.localToRemote[m.Local] = m.Remote
-		r.remoteToLocal[m.Remote] = m.Local
+// compile builds the mapping a [namespace.Binding] uses.
+func (r *NamespaceRules) compile() error {
+	overrides := make([]namespace.Override, len(r.Overrides))
+	for i, m := range r.Overrides {
+		overrides[i] = namespace.Override{Local: m.Local, Remote: m.Remote}
 	}
+
+	compiled, err := namespace.NewRules(r.Prefix, r.Suffix, overrides)
+	if err != nil {
+		return err
+	}
+
+	r.compiled, r.prepared = compiled, true
+
+	return nil
 }
 
-// reset drops the compiled lookup maps.
+// reset drops the compiled mapping.
 func (r *NamespaceRules) reset() {
-	r.localToRemote, r.remoteToLocal = nil, nil
+	r.compiled, r.prepared = namespace.Rules{}, false
 }
 
 // mustBeCompiled panics unless compile has run, so an unprepared config fails
 // loudly instead of silently ignoring its overrides.
 func (r *NamespaceRules) mustBeCompiled() {
-	if r.localToRemote == nil {
+	if !r.prepared {
 		panic("config: NamespaceRules used before Config.Prepare")
 	}
 }
@@ -475,10 +464,10 @@ func upstreamHostPort() validation.Check[string] {
 	}
 }
 
-// hostParts returns the parts of a hostPort template that make up its host:
-// everything before the last literal ':' that is not part of a "://" scheme
-// separator, or every part when there is none.
-func hostParts(parts []template.Part) []template.Part {
+// splitHostPort divides the parts of a hostPort template at the last literal
+// ':' that is not part of a "://" scheme separator, returning the host parts
+// before it and the port parts after it. With no such ':' every part is host.
+func splitHostPort(parts []template.Part) (host, port []template.Part) {
 	for i, part := range slices.Backward(parts) {
 		if part.Action {
 			continue
@@ -487,12 +476,15 @@ func hostParts(parts []template.Part) []template.Part {
 		text := part.Text
 		for j := len(text) - 1; j >= 0; j-- {
 			if text[j] == ':' && !strings.HasPrefix(text[j:], "://") {
-				return append(slices.Clone(parts[:i]), template.Part{Text: text[:j]})
+				host = append(slices.Clone(parts[:i]), template.Part{Text: text[:j]})
+				port = append([]template.Part{{Text: text[j+1:]}}, parts[i+1:]...)
+
+				return host, port
 			}
 		}
 	}
 
-	return parts
+	return parts, nil
 }
 
 // endsInLiteralDomain reports whether parts contain no actions, or end in
@@ -506,4 +498,13 @@ func endsInLiteralDomain(parts []template.Part) bool {
 	domain, ok := strings.CutPrefix(last.Text, ".")
 
 	return !last.Action && ok && validation.IsHostname()(domain) == nil
+}
+
+// readsMetadata reports whether p is an action that may read request metadata.
+// Variables and template calls count, since either can carry a value read
+// elsewhere in the template.
+func readsMetadata(p template.Part) bool {
+	return p.Action && (strings.Contains(p.Text, "Metadata") ||
+		strings.Contains(p.Text, "$") ||
+		strings.Contains(p.Text, "template"))
 }

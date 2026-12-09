@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,7 @@ type (
 	// spreads calls across several connections per target. Construct one with
 	// NewConn.
 	Conn struct {
-		factory  ConnFactory
+		factory  LeaseFactory
 		resolver Resolver
 		size     int
 		next     atomic.Uint64
@@ -42,6 +43,11 @@ type (
 	// the first argument is the logical cache key and the second is the dial
 	// address.
 	ConnFactory func(string, string, ...grpc.DialOption) (*grpc.ClientConn, error)
+
+	// LeaseFactory is a [ConnFactory] that also returns a release func, which the
+	// caller runs once it has finished with the connection. [Pool.Transient]
+	// satisfies it, and uses the release to know when a connection is idle.
+	LeaseFactory func(string, string, ...grpc.DialOption) (*grpc.ClientConn, func(), error)
 
 	// Resolver decides, per request, which connection a Conn should use. Resolve
 	// returns the pool cache key, the dial target, and the dial options for that
@@ -72,6 +78,15 @@ type (
 // socket exists until [Conn.WaitReady] or the first request. A dynamic resolver
 // defers creation to the first call that resolves a given target.
 func NewConn(f ConnFactory, r Resolver, opts ...ConnOption) (*Conn, error) {
+	return NewLeasedConn(func(key, target string, opts ...grpc.DialOption) (*grpc.ClientConn, func(), error) {
+		cc, err := f(key, target, opts...)
+		return cc, func() {}, err
+	}, r, opts...)
+}
+
+// NewLeasedConn is [NewConn] for a [LeaseFactory]: each call holds its lease
+// until the call, or the stream it opened, has finished.
+func NewLeasedConn(f LeaseFactory, r Resolver, opts ...ConnOption) (*Conn, error) {
 	cc := &Conn{
 		factory:  f,
 		resolver: r,
@@ -139,12 +154,15 @@ func WaitReady(ctx context.Context, conns ...*Conn) error {
 }
 
 // Invoke resolves the connection for this call and forwards the unary RPC to
-// it, satisfying [grpc.ClientConnInterface].
+// it, satisfying [grpc.ClientConnInterface]. The connection's lease is held
+// until the call returns.
 func (c *Conn) Invoke(ctx context.Context, method string, args any, reply any, opts ...grpc.CallOption) error {
-	cc, err := c.conn(ctx)
+	cc, release, err := c.conn(ctx)
 	if err != nil {
 		return err
 	}
+
+	defer release()
 
 	return cc.Invoke(ctx, method, args, reply, opts...)
 }
@@ -152,18 +170,38 @@ func (c *Conn) Invoke(ctx context.Context, method string, args any, reply any, o
 // NewStream resolves the connection for this call and opens the stream on it,
 // satisfying [grpc.ClientConnInterface]. The target is resolved from ctx before
 // any message is sent, so streaming and unary calls share one resolution path.
+// The connection's lease is held until the stream finishes, as reported by
+// [grpc.OnFinish] or by ctx ending, or released at once if the stream fails to
+// open.
 func (c *Conn) NewStream(
 	ctx context.Context,
 	desc *grpc.StreamDesc,
 	method string,
 	opts ...grpc.CallOption,
 ) (grpc.ClientStream, error) {
-	cc, err := c.conn(ctx)
+	cc, release, err := c.conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return cc.NewStream(ctx, desc, method, opts...)
+	// gRPC runs OnFinish when a stream it opened fails too, but an interceptor
+	// can fail before gRPC opens one, so the error path releases as well. An
+	// interceptor can also answer without opening a stream at all, so the end of
+	// ctx releases as a backstop.
+	release = sync.OnceFunc(release)
+	stop := context.AfterFunc(ctx, release)
+	finish := func() {
+		stop()
+		release()
+	}
+
+	s, err := cc.NewStream(ctx, desc, method, append(slices.Clip(opts), grpc.OnFinish(func(error) { finish() }))...)
+	if err != nil {
+		finish()
+		return nil, err
+	}
+
+	return s, nil
 }
 
 // WaitReady opens the underlying connections and blocks until each is ready or
@@ -205,11 +243,12 @@ func (c *Conn) WaitReady(ctx context.Context) error {
 	return nil
 }
 
-// conn resolves the request and returns the next pooled connection for it.
-func (c *Conn) conn(ctx context.Context) (*grpc.ClientConn, error) {
+// conn resolves the request and returns the next pooled connection for it,
+// along with the func that releases its lease.
+func (c *Conn) conn(ctx context.Context) (*grpc.ClientConn, func(), error) {
 	key, target, opts, err := c.resolver.Resolve(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	i := 0
@@ -221,7 +260,8 @@ func (c *Conn) conn(ctx context.Context) (*grpc.ClientConn, error) {
 }
 
 // connections resolves the request and returns every pooled connection for it,
-// creating any that do not exist yet, along with the dial target.
+// creating any that do not exist yet, along with the dial target. Nothing is
+// in flight on them, so their leases are released before this returns.
 func (c *Conn) connections(ctx context.Context) ([]*grpc.ClientConn, string, error) {
 	key, target, opts, err := c.resolver.Resolve(ctx)
 	if err != nil {
@@ -230,9 +270,12 @@ func (c *Conn) connections(ctx context.Context) ([]*grpc.ClientConn, string, err
 
 	conns := make([]*grpc.ClientConn, c.size)
 	for i := range conns {
-		if conns[i], err = c.factory(c.member(key, i), target, opts...); err != nil {
+		var release func()
+		if conns[i], release, err = c.factory(c.member(key, i), target, opts...); err != nil {
 			return nil, "", err
 		}
+
+		release()
 	}
 
 	return conns, target, nil

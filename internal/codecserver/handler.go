@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"go.temporal.io/proxy/internal/auth"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/logger"
 	"go.temporal.io/proxy/pkg/logger/tag"
@@ -62,14 +63,14 @@ type (
 	Codecs interface {
 		// Decode opens payloads that arrived from an upstream. local is the local
 		// namespace name and may be empty, since opening a sealed payload selects
-		// its key by the ID recorded in the payload itself. remote is the name the
-		// caller sent. When set, opened payloads are compared with it under the
-		// vault's binding mode: strict refuses a mismatch, while permissive and off
-		// open it and count it.
+		// its key by the ID recorded in the payload itself. label is the name the
+		// payloads were bound to on the gRPC path. When set, opened payloads are
+		// compared with it under the vault's binding mode: strict refuses a
+		// mismatch, while permissive and off open it and count it.
 		//
 		// Returns an error if a payload cannot be opened. The handler never
 		// forwards that error's text to the caller.
-		Decode(ctx context.Context, local, remote string, payloads []*common.Payload) ([]*common.Payload, error)
+		Decode(ctx context.Context, local, label string, payloads []*common.Payload) ([]*common.Payload, error)
 
 		// OpenDecode returns ctx carrying the budget a request's payloads decode
 		// against, and the func that releases it. Decode charges a budget already
@@ -80,23 +81,18 @@ type (
 		// Encode seals payloads bound for an upstream. local is the local namespace
 		// name and selects the key policy, so an empty local takes the default
 		// policy rather than a namespace's own. Sealed payloads are bound to
-		// remote, the name the caller sent.
+		// label, as the gRPC path would bind them.
 		//
 		// Returns an error if a payload cannot be sealed. The handler never
 		// forwards that error's text to the caller.
-		Encode(ctx context.Context, local, remote string, payloads []*common.Payload) ([]*common.Payload, error)
+		Encode(ctx context.Context, local, label string, payloads []*common.Payload) ([]*common.Payload, error)
 	}
 
-	// Namespaces maps the namespace name a caller sends to the one the codecs
-	// key on. It is satisfied by [OverrideMap].
-	//
-	// Implementations must be safe for concurrent use and must be total: there
-	// is no error path, because a name the mapping does not know is a name that
-	// needs no translation.
-	Namespaces interface {
-		// Local returns the local namespace name for remote, or remote unchanged
-		// when it maps no override.
-		Local(remote string) string
+	// Resolver resolves the namespace name a caller sends to the identity the
+	// gRPC path would have used for it. It is satisfied by [namespace.Index].
+	// Implementations must be safe for concurrent use.
+	Resolver interface {
+		Resolve(sent string) (namespace.Identity, error)
 	}
 
 	// Option configures a [Handler].
@@ -114,19 +110,20 @@ type (
 
 	handler struct {
 		codecs   Codecs
-		ns       Namespaces
+		ns       Resolver
 		reporter *Reporter
 		opts     options
 	}
 
 	// resolvedNamespace is the namespace a request addresses, resolved once
 	// before authentication so the route acts on the namespace that was
-	// authorized, even when the authenticator strips the header naming it. name
-	// is the local name, sent the name the caller used.
+	// authorized, even when the authenticator strips the header naming it. err
+	// is a resolution failure, reported only after authentication.
 	resolvedNamespace struct {
-		name  string
+		id    namespace.Identity
 		sent  string
 		named bool
+		err   error
 	}
 
 	// namespaceKey carries a resolvedNamespace on a request's context.
@@ -147,7 +144,7 @@ type (
 // the SDK's own handler answers 404.
 //
 // Panics if r is nil. The returned handler is safe for concurrent use.
-func Handler(c Codecs, n Namespaces, r *Reporter, opts ...Option) http.Handler {
+func Handler(c Codecs, n Resolver, r *Reporter, opts ...Option) http.Handler {
 	if r == nil {
 		panic("codecserver: Handler requires a non-nil reporter")
 	}
@@ -284,11 +281,11 @@ func (h *handler) payloads(
 			defer release()
 		}
 
-		out, err := fn(ctx, ns.name, ns.sent, in.Payloads)
+		out, err := fn(ctx, ns.id.Local, ns.id.Label, in.Payloads)
 		if err != nil {
 			h.opts.log.Error("Codec server failed to transform payloads",
 				tag.String("route", route),
-				tag.String("namespace", ns.name),
+				tag.String("namespace", ns.id.Local),
 				tag.Error(err),
 			)
 
@@ -320,11 +317,20 @@ func (h *handler) download(w http.ResponseWriter, r *http.Request) {
 	fail(w, http.StatusBadRequest, "all payloads must be storage references")
 }
 
-// prologue resolves the namespace and enforces that one was named when the
-// route requires it. It writes the response and reports ok=false when the
-// request may not proceed.
+// prologue rejects a namespace that failed to resolve and enforces that one was
+// named when the route requires it. It writes the response and reports
+// ok=false when the request may not proceed.
 func (h *handler) prologue(w http.ResponseWriter, r *http.Request, namespaceRequired bool) (resolvedNamespace, bool) {
 	ns := requestNamespace(r)
+	if ns.err != nil {
+		fail(w, http.StatusBadRequest, fmt.Sprintf(
+			"namespace %q could name more than one namespace this proxy serves, so it cannot pick a key policy or label",
+			ns.sent,
+		))
+
+		return resolvedNamespace{}, false
+	}
+
 	if namespaceRequired && !ns.named {
 		fail(w, http.StatusBadRequest,
 			"a namespace is required: send it as the "+namespaceHeader+" header or in the request path")
@@ -335,9 +341,10 @@ func (h *handler) prologue(w http.ResponseWriter, r *http.Request, namespaceRequ
 	return ns, true
 }
 
-// namespace returns the namespace the request addresses: the local name, the
-// name the caller sent, and whether it named one at all. The path segment wins
-// over the header, since a caller that put it in the URL was explicit about it.
+// namespace returns the namespace the request addresses: its resolved identity,
+// the name the caller sent, and whether it named one at all. The path segment
+// wins over the header, since a caller that put it in the URL was explicit
+// about it.
 func (h *handler) namespace(r *http.Request) resolvedNamespace {
 	sent := r.PathValue("ns")
 	if sent == "" {
@@ -348,7 +355,9 @@ func (h *handler) namespace(r *http.Request) resolvedNamespace {
 		return resolvedNamespace{}
 	}
 
-	return resolvedNamespace{name: h.ns.Local(sent), sent: sent, named: true}
+	id, err := h.ns.Resolve(sent)
+
+	return resolvedNamespace{id: id, sent: sent, named: true, err: err}
 }
 
 // instrument reports every request reaching route with the status the caller
@@ -389,9 +398,15 @@ func fail(w http.ResponseWriter, status int, message string) {
 }
 
 // namespaceName returns the local namespace the request addresses, or "" when
-// it named none, for the authenticator to authorize on.
+// it named none, for the authenticator to authorize on. A name that failed to
+// resolve is passed as sent, since the request is refused after authentication.
 func namespaceName(r *http.Request) string {
-	return requestNamespace(r).name
+	ns := requestNamespace(r)
+	if ns.err != nil {
+		return ns.sent
+	}
+
+	return ns.id.Local
 }
 
 // rejectionStatus keeps every authentication failure a 4xx: a browser retries

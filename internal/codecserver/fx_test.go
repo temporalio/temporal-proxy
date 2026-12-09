@@ -1,6 +1,7 @@
 package codecserver_test
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,9 +17,38 @@ import (
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/httpserver"
 	"go.temporal.io/proxy/internal/metrics"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/proxy"
+	"go.temporal.io/proxy/internal/router"
 	"go.temporal.io/proxy/pkg/logger"
 )
+
+// ambiguousPolicyYAML routes x to a suffixed upstream and x.acct to one with no
+// rules, so a caller sending x.acct could mean either, and x carries an
+// encryption policy.
+const ambiguousPolicyYAML = `
+hostPort: 127.0.0.1:7233
+routing:
+  default: cloud
+  rules:
+    - upstream: plain
+      match:
+        namespace: x.acct
+upstreams:
+  - name: cloud
+    hostPort: cloud.example.test:7233
+    namespaces:
+      rules:
+        suffix: .acct
+  - name: plain
+    hostPort: plain.example.test:7233
+encryption:
+  overrides:
+    x:
+      uri: testing://a2V5
+      duration: 1h
+      renewBefore: 10m
+`
 
 type contributed struct {
 	fx.In
@@ -54,6 +84,7 @@ func TestModuleContributesRoutes(t *testing.T) {
 					return metrics.New("test", promauto.With(prometheus.NewRegistry()))
 				}),
 				fx.Provide(func() logger.Logger { return logger.NewNoopLogger() }),
+				fx.Provide(func() *router.Mux { return router.New("", "") }),
 				codecserver.Module,
 				fx.Invoke(func(c contributed) { routes = c.Routes }),
 				fx.NopLogger,
@@ -120,6 +151,7 @@ func TestModuleRequiresANamespaceUnderStrict(t *testing.T) {
 					return metrics.New("test", promauto.With(prometheus.NewRegistry()))
 				}),
 				fx.Provide(func() logger.Logger { return logger.NewNoopLogger() }),
+				fx.Provide(func() *router.Mux { return router.New("", "") }),
 				codecserver.Module,
 				fx.Invoke(func(c contributed) { routes = c.Routes }),
 				fx.NopLogger,
@@ -142,4 +174,107 @@ const testResponseLimit = 128 << 20
 // testLimiter returns a pool too large for these tests to reach.
 func testLimiter() *proxy.DecodeLimiter {
 	return proxy.NewDecodeLimiter(1 << 40)
+}
+
+// TestModuleChecksNamespacesOnlyWhenEnabled pins that an ambiguous policy key
+// fails startup only when the codec server would serve it. Building the index
+// regardless fails the disabled row; skipping the check fails the enabled row.
+func TestModuleChecksNamespacesOnlyWhenEnabled(t *testing.T) {
+	t.Parallel()
+
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			t.Parallel()
+
+			cfg, err := config.Load(strings.NewReader(ambiguousPolicyYAML))
+			require.NoError(t, err)
+			cfg.HTTP.CodecServer.Enabled = enabled
+
+			app := fx.New(
+				fx.Supply(cfg),
+				fx.Provide(func() (*proxy.Codecs, error) {
+					return proxy.NewCodecs(proxy.CodecOptions{DecodeLimiter: testLimiter(), ResponseLimit: testResponseLimit})
+				}),
+				fx.Provide(func() api.Connections { return api.Connections{} }),
+				fx.Provide(func() *metrics.Factory {
+					return metrics.New("test", promauto.With(prometheus.NewRegistry()))
+				}),
+				fx.Provide(func() logger.Logger { return logger.NewNoopLogger() }),
+				fx.Provide(func() *router.Mux { return router.MuxFor(cfg.Routing) }),
+				codecserver.Module,
+				fx.Invoke(func(contributed) {}),
+				fx.NopLogger,
+			)
+
+			if !enabled {
+				require.NoError(t, app.Err())
+				return
+			}
+
+			require.ErrorIs(t, app.Err(), namespace.ErrAmbiguous)
+			require.ErrorContains(t, app.Err(), "x.acct")
+		})
+	}
+}
+
+// TestModuleResolvesWireNamesUnderGlobRules pins that a glob routing rule does
+// not count as naming a wire name it happens to match. Counting any rule match
+// makes prod-orders.acct both the wire name of prod-orders and a local
+// namespace of its own, which fails startup for an encryption override.
+func TestModuleResolvesWireNamesUnderGlobRules(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		rules string
+	}{
+		{name: "prefix glob", rules: "    - upstream: cloud\n      match:\n        namespace: prod-*\n"},
+		{name: "catch-all glob", rules: "    - upstream: cloud\n      match:\n        namespace: \"*\"\n"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg, err := config.Load(strings.NewReader(`
+hostPort: 127.0.0.1:7233
+routing:
+  default: oss
+  rules:
+` + tc.rules + `upstreams:
+  - name: cloud
+    hostPort: cloud.example.test:7233
+    namespaces:
+      rules:
+        suffix: .acct
+  - name: oss
+    hostPort: oss.example.test:7233
+encryption:
+  overrides:
+    prod-orders:
+      uri: testing://a2V5
+      duration: 1h
+      renewBefore: 10m
+`))
+			require.NoError(t, err)
+			cfg.HTTP.CodecServer.Enabled = true
+
+			app := fx.New(
+				fx.Supply(cfg),
+				fx.Provide(func() (*proxy.Codecs, error) {
+					return proxy.NewCodecs(proxy.CodecOptions{DecodeLimiter: testLimiter(), ResponseLimit: testResponseLimit})
+				}),
+				fx.Provide(func() api.Connections { return api.Connections{} }),
+				fx.Provide(func() *metrics.Factory {
+					return metrics.New("test", promauto.With(prometheus.NewRegistry()))
+				}),
+				fx.Provide(func() logger.Logger { return logger.NewNoopLogger() }),
+				fx.Provide(func() *router.Mux { return router.MuxFor(cfg.Routing) }),
+				codecserver.Module,
+				fx.Invoke(func(contributed) {}),
+				fx.NopLogger,
+			)
+			require.NoError(t, app.Err())
+		})
+	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"go.temporal.io/proxy/internal/cloud"
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/pkg/testutil"
 	"go.temporal.io/proxy/pkg/validation"
 )
@@ -83,7 +84,7 @@ func TestNamespaceRules_Local(t *testing.T) {
 
 			cfg, err := config.Load(strings.NewReader(tc.yaml))
 			require.NoError(t, err)
-			require.Equal(t, tc.want, cfg.Upstreams[0].Namespaces.Rules.Local(tc.remoteNS))
+			require.Equal(t, tc.want, wireRules(cfg, 0).Local(tc.remoteNS))
 		})
 	}
 }
@@ -150,7 +151,7 @@ func TestNamespaceRules_Remote(t *testing.T) {
 
 			cfg, err := config.Load(strings.NewReader(tc.yaml))
 			require.NoError(t, err)
-			require.Equal(t, tc.want, cfg.Upstreams[0].Namespaces.Rules.Remote(tc.localNS))
+			require.Equal(t, tc.want, wireRules(cfg, 0).Remote(tc.localNS))
 		})
 	}
 }
@@ -667,28 +668,6 @@ func TestUpstreamOutboundTLS(t *testing.T) {
 	}
 }
 
-func TestNamespaceRulesConfigured(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		rules config.NamespaceRules
-		want  bool
-	}{
-		{"empty", config.NamespaceRules{}, false},
-		{"prefix set", config.NamespaceRules{Prefix: "acme-"}, true},
-		{"suffix set", config.NamespaceRules{Suffix: "-prod"}, true},
-		{"override set", config.NamespaceRules{Overrides: []config.NamespaceMapping{{Local: "a", Remote: "b"}}}, true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, tt.want, tt.rules.Configured())
-		})
-	}
-}
-
 func TestUpstream_IsCloud(t *testing.T) {
 	t.Parallel()
 
@@ -987,7 +966,7 @@ func TestUpstreamCloudSuffixRoundTrip(t *testing.T) {
 				}},
 			}
 			require.NoError(t, cfg.Prepare())
-			rules := &cfg.Upstreams[0].Namespaces.Rules
+			rules := wireRules(cfg, 0)
 			require.Equal(t, tt.remote, rules.Remote(tt.local))
 			require.NoError(t, cloud.ValidateNamespace(rules.Remote(tt.local)))
 			require.Equal(t, tt.local, rules.Local(tt.remote))
@@ -1150,9 +1129,9 @@ func TestUpstreamTemplatedHostEndsInLiteralDomain(t *testing.T) {
 		{name: "fully qualified suffix", hostPort: "{{ .RemoteNamespace }}.acme.example.:7233"},
 		{name: "scheme prefix", hostPort: "dns:///{{ .RemoteNamespace }}.acme.example:7233"},
 		{name: "srv target", hostPort: "srv:///_grpc._tcp.{{ .RemoteNamespace }}.svc"},
-		{name: "templated port", hostPort: `127.0.0.1:{{ index .Metadata "port" }}`},
-		{name: "templated port on ipv6", hostPort: `[::1]:{{ index .Metadata "port" }}`},
-		{name: "domain suffix and templated port", hostPort: `{{ .RemoteNamespace }}.acme.example:{{ index .Metadata "port" }}`},
+		{name: "templated port", hostPort: "127.0.0.1:{{ .LocalNamespace }}"},
+		{name: "templated port on ipv6", hostPort: "[::1]:{{ .LocalNamespace }}"},
+		{name: "domain suffix and templated port", hostPort: "{{ .RemoteNamespace }}.acme.example:{{ .LocalNamespace }}"},
 		{name: "templated label mid-host", hostPort: `{{ .RemoteNamespace }}.{{ index .Metadata "dc" }}.acme.example:7233`},
 		{name: "server name suffix", hostPort: "acme.example:7233", serverName: "{{ .RemoteNamespace }}.sni.example"},
 		{name: "whole host", hostPort: `{{ index .Metadata "x-upstream" }}`, wantTuples: [][2]string{hostPortErr}},
@@ -1203,4 +1182,104 @@ func TestUpstreamTemplatedHostEndsInLiteralDomain(t *testing.T) {
 			require.ElementsMatch(t, tt.wantTuples, got)
 		})
 	}
+}
+
+func TestUpstreamTemplatedPortIsNotReadFromMetadata(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		hostPort string
+		wantErr  bool
+	}{
+		{name: "literal port", hostPort: "{{ .RemoteNamespace }}.acme.example:7233"},
+		{name: "port from namespace", hostPort: "127.0.0.1:{{ .LocalNamespace }}"},
+		{name: "port from literal action", hostPort: `127.0.0.1:{{ "7233" }}`},
+		{name: "metadata in host label", hostPort: `{{ .RemoteNamespace }}.{{ index .Metadata "dc" }}.acme.example:7233`},
+		{name: "metadata port", hostPort: `127.0.0.1:{{ index .Metadata "port" }}`, wantErr: true},
+		{name: "metadata port on ipv6", hostPort: `[::1]:{{ index .Metadata "port" }}`, wantErr: true},
+		{name: "metadata port after scheme", hostPort: `dns:///{{ .RemoteNamespace }}.acme.example:{{ .Metadata.port }}`, wantErr: true},
+		{name: "metadata port suffix", hostPort: `acme.example:72{{ index .Metadata "port" }}`, wantErr: true},
+		{name: "metadata port in block", hostPort: `acme.example:{{ with .Metadata }}{{ index . "port" }}{{ end }}`, wantErr: true},
+		{
+			name:     "metadata port through a variable",
+			hostPort: `{{ $p := index .Metadata "port" }}{{ .RemoteNamespace }}.acme.example:{{ $p }}`,
+			wantErr:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			up := &config.Upstream{Name: "u", Listen: config.ListenConfig{HostPort: tt.hostPort}}
+
+			err := up.Validate()
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+
+			var errs validation.Errors
+			require.ErrorAs(t, err, &errs)
+			require.Len(t, errs, 1)
+			require.Equal(t, "hostPort", errs[0].Field)
+			require.Contains(t, errs[0].Message, "port must not be read from request metadata")
+		})
+	}
+}
+
+func TestUpstreamListBinding(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := config.Load(strings.NewReader(`
+hostPort: 127.0.0.1:7233
+upstreams:
+  - name: a
+    hostPort: 127.0.0.1:7234
+    namespaces:
+      rules:
+        suffix: .a
+  - name: b
+    hostPort: 127.0.0.1:7235
+    namespaces:
+      bindingLabelsFrom: a
+      rules:
+        suffix: .b
+`))
+	require.NoError(t, err)
+
+	cases := []struct {
+		name     string
+		upstream int
+		want     namespace.Identity
+	}{
+		{
+			name:     "own rules",
+			upstream: 0,
+			want:     namespace.Identity{Upstream: "a", Local: "orders", Wire: "orders.a", Label: "orders.a"},
+		},
+		{
+			name:     "labels from another upstream",
+			upstream: 1,
+			want:     namespace.Identity{Upstream: "b", Local: "orders", Wire: "orders.b", Label: "orders.a"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			b := cfg.Upstreams.Binding(&cfg.Upstreams[tc.upstream])
+			require.Equal(t, tc.want, b.Identify("orders"))
+		})
+	}
+}
+
+func TestUpstreamListBindingPanicsBeforePrepare(t *testing.T) {
+	t.Parallel()
+
+	ul := config.UpstreamList{{Name: "a", Namespaces: config.NamespaceConfig{Rules: config.NamespaceRules{Suffix: ".a"}}}}
+
+	require.PanicsWithValue(t, "config: NamespaceRules used before Config.Prepare", func() { ul.Binding(&ul[0]) })
 }

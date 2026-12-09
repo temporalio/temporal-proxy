@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.temporal.io/proxy/internal/config"
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/services"
 	"go.temporal.io/proxy/pkg/validation"
 )
@@ -118,6 +119,137 @@ encryption:
 	require.Equal(t, []string{"gcpkms://projects/p", "testing://y"}, urlStrings(def.DecryptURIs))
 	require.Equal(t, time.Hour, def.Duration)
 	require.Equal(t, 10*time.Minute, def.RenewBefore)
+}
+
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		yaml string
+		key  string
+	}{
+		{
+			name: "top level",
+			yaml: "hostPort: :8080\nhostPrt: :8081\n" + upstreamYAML,
+			key:  "hostPrt",
+		},
+		{
+			name: "inline field in a list item",
+			yaml: "hostPort: :8080\n" + upstreamYAML + "    hostPrt: 127.0.0.1:7234\n",
+			key:  "hostPrt",
+		},
+		{
+			name: "misnamed decrypt-only keys",
+			yaml: "hostPort: :8080\n" + upstreamYAML + `encryption:
+  enabled: true
+  namespaceBinding: off
+  default:
+    uri: testing://a
+    duration: 1h
+    renewBefore: 10m
+    decryptOnlyURIs:
+      - testing://b
+`,
+			key: "decryptOnlyURIs",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := config.Load(strings.NewReader(tc.yaml))
+			require.ErrorContains(t, err, `unknown field "`+tc.key+`"`)
+		})
+	}
+}
+
+func TestLoadAllowsXPrefixedKeys(t *testing.T) {
+	t.Parallel()
+
+	const doc = `hostPort: :8080
+x-upstream: &upstream
+  hostPort: a.tmprl.cloud:7233
+upstreams:
+  - name: cloud
+    <<: *upstream
+`
+
+	cfg, err := config.Load(strings.NewReader(doc))
+	require.NoError(t, err)
+	require.Equal(t, "a.tmprl.cloud:7233", cfg.Upstreams[0].Listen.HostPort)
+}
+
+// TestLoadErrorsOmitExpandedSecrets is not parallel because it uses t.Setenv.
+// Decoding runs after ${VAR} expansion, so an error that quotes the source
+// lines around the failure would print the expanded secret. The secret holds a
+// slash because url.Parse reads the text before one as a port and quotes it, so
+// each fragment is checked rather than the whole value.
+func TestLoadErrorsOmitExpandedSecrets(t *testing.T) {
+	const secret = "s3cr3t/api-key"
+
+	t.Setenv("CONFIG_TEST_API_KEY", secret)
+
+	upstream := func(extra string) string {
+		return "hostPort: :8080\nupstreams:\n  - name: cloud\n    hostPort: a.tmprl.cloud:7233\n" +
+			"    credentials:\n      static:\n        apiKey: ${CONFIG_TEST_API_KEY}\n" + extra
+	}
+
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "unknown field",
+			yaml:    upstream("    insecur: true\n"),
+			wantErr: `unknown field "insecur"`,
+		},
+		{
+			name:    "type mismatch",
+			yaml:    upstream("    insecure: [true]\n"),
+			wantErr: "cannot unmarshal",
+		},
+		{
+			name:    "syntax error",
+			yaml:    upstream("    insecure: true: false\n"),
+			wantErr: "[8:",
+		},
+		{
+			name: "invalid url",
+			yaml: upstream("") + "encryption:\n  default:\n" +
+				"    uri: \"vault://user:${CONFIG_TEST_API_KEY}@%zz\"\n",
+			wantErr: "invalid url",
+		},
+		{
+			name: "invalid url with a valid host",
+			yaml: upstream("") + "encryption:\n  default:\n" +
+				"    uri: \"vault://user:${CONFIG_TEST_API_KEY}@host\"\n",
+			wantErr: "invalid url",
+		},
+		{
+			name:    "invalid duration",
+			yaml:    upstream("") + "health:\n  interval: ${CONFIG_TEST_API_KEY}\n",
+			wantErr: "invalid duration",
+		},
+		{
+			name:    "invalid byte size",
+			yaml:    upstream("") + "compression:\n  maxDecodedInFlight: 1${CONFIG_TEST_API_KEY}\n",
+			wantErr: "invalid byte size",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(strings.NewReader(tc.yaml))
+			require.ErrorContains(t, err, tc.wantErr)
+
+			for frag := range strings.SplitSeq(secret, "/") {
+				require.NotContains(t, err.Error(), frag)
+			}
+		})
+	}
 }
 
 func TestLoad_InvalidEncryptionURL(t *testing.T) {
@@ -739,7 +871,7 @@ upstreams:
 `))
 	require.NoError(t, err)
 
-	rules := &cfg.Upstreams[0].Namespaces.Rules
+	rules := wireRules(cfg, 0)
 	require.Equal(t, "legacy-prod.acct", rules.Remote("legacy"))
 	require.Equal(t, "legacy", rules.Local("legacy-prod.acct"))
 	require.Equal(t, "payments.acct", rules.Remote("payments"))
@@ -751,7 +883,7 @@ func TestConfigPrepareGoBuiltOverridesTranslate(t *testing.T) {
 	cfg := preparedWithRules(t, config.NamespaceRules{
 		Overrides: []config.NamespaceMapping{{Local: "a", Remote: "b"}},
 	})
-	require.Equal(t, "b", cfg.Upstreams[0].Namespaces.Rules.Remote("a"))
+	require.Equal(t, "b", wireRules(cfg, 0).Remote("a"))
 }
 
 func TestConfigPrepareRecompiles(t *testing.T) {
@@ -763,7 +895,7 @@ func TestConfigPrepareRecompiles(t *testing.T) {
 
 	cfg.Upstreams[0].Namespaces.Rules.Overrides[0].Remote = "c"
 	require.NoError(t, cfg.Prepare())
-	require.Equal(t, "c", cfg.Upstreams[0].Namespaces.Rules.Remote("a"))
+	require.Equal(t, "c", wireRules(cfg, 0).Remote("a"))
 }
 
 func TestConfigPrepareFailureClearsCompiledState(t *testing.T) {
@@ -773,16 +905,7 @@ func TestConfigPrepareFailureClearsCompiledState(t *testing.T) {
 	cfg.Listen.HostPort = "not a host port"
 	require.Error(t, cfg.Prepare())
 
-	rules := &cfg.Upstreams[0].Namespaces.Rules
-	require.Panics(t, func() { rules.Remote("a") })
-}
-
-func TestNamespaceRulesPanicsBeforePrepare(t *testing.T) {
-	t.Parallel()
-
-	rules := &config.NamespaceRules{Suffix: ".acct"}
-	require.Panics(t, func() { rules.Remote("a") })
-	require.Panics(t, func() { rules.Local("a.acct") })
+	require.Panics(t, func() { cfg.Upstreams.Binding(&cfg.Upstreams[0]) })
 }
 
 // preparedWithRules returns a minimal prepared config whose only upstream uses
@@ -801,4 +924,10 @@ func preparedWithRules(t *testing.T, rules config.NamespaceRules) *config.Config
 	require.NoError(t, cfg.Prepare())
 
 	return cfg
+}
+
+// wireRules returns the compiled rules the upstream at i translates request
+// names with.
+func wireRules(cfg *config.Config, i int) namespace.Rules {
+	return cfg.Upstreams.Binding(&cfg.Upstreams[i]).Wire
 }

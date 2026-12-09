@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/protoutil"
 )
 
@@ -39,8 +40,7 @@ type (
 func TestUnaryClientInterceptorTranslatesBothDirections(t *testing.T) {
 	t.Parallel()
 
-	tr := protoutil.NewTranslator(protoregistry.GlobalFiles)
-	interceptor := unaryClientInterceptor(tr, remote, local)
+	tr := newNSTranslation(protoutil.NewTranslator(protoregistry.GlobalFiles), mustRules(t, "remote-", "", nil))
 
 	req := &workflowservice.StartWorkflowExecutionRequest{Namespace: "ns"}
 	reply := &workflowservice.DescribeNamespaceResponse{}
@@ -53,23 +53,76 @@ func TestUnaryClientInterceptorTranslatesBothDirections(t *testing.T) {
 		return nil
 	}
 
-	err := interceptor(t.Context(), "/svc/Method", req, reply, nil, invoker)
+	err := tr.unary(t.Context(), "/svc/Method", req, reply, nil, invoker)
 	require.NoError(t, err)
-	require.Equal(t, "local-remote-back", reply.NamespaceInfo.Name)
+	require.Equal(t, "back", reply.NamespaceInfo.Name)
+}
+
+// TestTranslationRepliesMapOwnWireNameToLocal pins the collision rule: with
+// suffix .acct and override a -> x.acct, both a and x go out as x.acct, so a
+// reply naming x.acct must come back as the request's own local name. Consulting
+// the rules first fails the "x" rows; ignoring the identity's Local fails them
+// too; applying the identity to other names fails "other names".
+func TestTranslationRepliesMapOwnWireNameToLocal(t *testing.T) {
+	t.Parallel()
+
+	rules := mustRules(t, "", ".acct", []namespace.Override{{Local: "a", Remote: "x.acct"}})
+
+	cases := []struct {
+		name  string
+		id    *namespace.Identity
+		reply string
+		want  string
+	}{
+		{name: "x", id: &namespace.Identity{Local: "x", Wire: "x.acct"}, reply: "x.acct", want: "x"},
+		{name: "a", id: &namespace.Identity{Local: "a", Wire: "x.acct"}, reply: "x.acct", want: "a"},
+		{name: "no identity", reply: "x.acct", want: "a"},
+		{name: "other names", id: &namespace.Identity{Local: "x", Wire: "x.acct"}, reply: "billing.acct", want: "billing"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			if tc.id != nil {
+				ctx = namespace.With(ctx, tc.id)
+			}
+
+			tr := newNSTranslation(protoutil.NewTranslator(protoregistry.GlobalFiles), rules)
+
+			reply := &workflowservice.DescribeNamespaceResponse{}
+			invoker := func(_ context.Context, _ string, _, got any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+				got.(*workflowservice.DescribeNamespaceResponse).NamespaceInfo = namespaceInfo(tc.reply)
+				return nil
+			}
+			require.NoError(t, tr.unary(ctx, "/svc/Method", &workflowservice.DescribeNamespaceRequest{}, reply, nil, invoker))
+			require.Equal(t, tc.want, reply.NamespaceInfo.Name, "unary")
+
+			fake := &fakeClientStream{recv: &workflowservice.DescribeNamespaceResponse{NamespaceInfo: namespaceInfo(tc.reply)}}
+			streamer := func(context.Context, *grpc.StreamDesc, *grpc.ClientConn, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+				return fake, nil
+			}
+			cs, err := tr.stream(ctx, &grpc.StreamDesc{}, nil, "/svc/Stream", streamer)
+			require.NoError(t, err)
+
+			got := &workflowservice.DescribeNamespaceResponse{}
+			require.NoError(t, cs.RecvMsg(got))
+			require.Equal(t, tc.want, got.NamespaceInfo.Name, "stream")
+		})
+	}
 }
 
 func TestStreamClientInterceptorTranslatesSendAndRecv(t *testing.T) {
 	t.Parallel()
 
-	tr := protoutil.NewTranslator(protoregistry.GlobalFiles)
+	tr := newNSTranslation(protoutil.NewTranslator(protoregistry.GlobalFiles), mustRules(t, "remote-", "", nil))
 	fake := &fakeClientStream{}
 	streamer := func(context.Context, *grpc.StreamDesc, *grpc.ClientConn, string, ...grpc.CallOption) (grpc.ClientStream, error) {
 		return fake, nil
 	}
 
-	cs, err := streamClientInterceptor(tr, remote, local)(
-		t.Context(), &grpc.StreamDesc{}, nil, "/svc/Stream", streamer,
-	)
+	cs, err := tr.stream(t.Context(), &grpc.StreamDesc{}, nil, "/svc/Stream", streamer)
 	require.NoError(t, err)
 
 	sent := &workflowservice.StartWorkflowExecutionRequest{Namespace: "ns"}
@@ -79,7 +132,7 @@ func TestStreamClientInterceptorTranslatesSendAndRecv(t *testing.T) {
 	fake.recv = &workflowservice.DescribeNamespaceResponse{NamespaceInfo: namespaceInfo("remote-back")}
 	got := &workflowservice.DescribeNamespaceResponse{}
 	require.NoError(t, cs.RecvMsg(got))
-	require.Equal(t, "local-remote-back", got.NamespaceInfo.Name)
+	require.Equal(t, "back", got.NamespaceInfo.Name)
 }
 
 func TestTranslateStatusErrorRewritesDetailNamespace(t *testing.T) {
@@ -137,11 +190,7 @@ func TestOutboundNamespaceTranslation(t *testing.T) {
 	translator := protoutil.NewTranslator(protoregistry.GlobalFiles)
 	dialOpts := append(
 		[]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
-		TranslationDialOptions(
-			translator,
-			func(s string) string { return "remote-" + s },
-			func(s string) string { return "local-" + s },
-		)...,
+		TranslationDialOptions(translator, mustRules(t, "remote-", "", nil))...,
 	)
 	cc, err := grpc.NewClient(lis.Addr().String(), dialOpts...)
 	require.NoError(t, err)
@@ -186,8 +235,6 @@ func (f *fakeClientStream) RecvMsg(m any) error {
 	proto.Merge(m.(proto.Message), f.recv)
 	return nil
 }
-
-func remote(s string) string { return "remote-" + s }
 
 func local(s string) string { return "local-" + s }
 

@@ -3,7 +3,6 @@ package router
 import (
 	"context"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -22,21 +21,21 @@ type (
 		Resolve(ctx context.Context, method, namespace string, md map[string][]string) (Target, error)
 	}
 
-	// director maps the upstream name the Mux chooses to that upstream's handler.
+	// director maps the upstream name the Mux chooses to that upstream's Target.
 	director struct {
-		handlers map[string]grpc.StreamHandler
+		targets  map[string]Target
 		mux      *Mux
 		reporter *Reporter
 		logger   logger.Logger
 	}
 )
 
-// NewDirector returns the Director that routes a request with mux and looks the
-// chosen upstream's handler up in handlers. A nil log falls back to the default
+// NewDirector returns the Director that routes a request with mux and returns
+// the chosen upstream's entry in targets. A nil log falls back to the default
 // logger.
 func NewDirector(
 	mux *Mux,
-	handlers map[string]grpc.StreamHandler,
+	targets map[string]Target,
 	rep *Reporter,
 	log logger.Logger,
 ) Director {
@@ -45,7 +44,7 @@ func NewDirector(
 	}
 
 	return &director{
-		handlers: handlers,
+		targets:  targets,
 		mux:      mux,
 		reporter: rep,
 		logger:   log.With(tag.Component("router")),
@@ -71,7 +70,7 @@ func (d *director) Resolve(
 
 	d.reporter.Decision(ctx, upstream, outcome)
 
-	handle, ok := d.handlers[upstream]
+	target, ok := d.targets[upstream]
 	if !ok {
 		d.reporter.ForwardingError(ctx, upstream, reasonNoHandler)
 		return Target{}, status.Errorf(codes.Unavailable, "router: no handler for upstream %q", upstream)
@@ -91,5 +90,5 @@ func (d *director) Resolve(
 		)
 	}
 
-	return Target{Upstream: upstream, Handle: handle}, nil
+	return target, nil
 }

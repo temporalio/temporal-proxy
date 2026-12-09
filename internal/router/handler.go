@@ -9,6 +9,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"go.temporal.io/proxy/internal/namespace"
 	"go.temporal.io/proxy/internal/rpc"
 	"go.temporal.io/proxy/internal/services"
 	"go.temporal.io/proxy/internal/transport/meta"
@@ -16,22 +17,24 @@ import (
 
 type (
 	// Target is the routing result returned by Director.Resolve on success: the
-	// chosen upstream's name (always non-empty) and the handler that serves the
-	// stream. Handle receives the routed stream, whose outgoing metadata carries
-	// the resolved namespace; it must let that value override any the caller
-	// sent. On a non-nil error the Target is unused and callers must ignore its
-	// fields.
+	// chosen upstream's name (always non-empty), its namespace binding, and the
+	// handler that serves the stream. Handle receives the routed stream, whose
+	// context carries the request's [namespace.Identity] on that upstream when
+	// the request names a namespace. On a non-nil error the Target is unused and
+	// callers must ignore its fields.
 	Target struct {
 		Upstream string
+		Binding  *namespace.Binding
 		Handle   grpc.StreamHandler
 	}
 
 	// routedStream is the gateway's stream as a Target's handler sees it: the same
-	// stream, with a context carrying the namespace the router resolved as
-	// outgoing metadata.
+	// stream, with a context carrying the identity the router resolved. The
+	// identity lives here so binding it costs no allocation beyond the stream.
 	routedStream struct {
 		grpc.ServerStream
 		ctx context.Context
+		id  namespace.Identity
 	}
 )
 
@@ -41,7 +44,7 @@ type (
 // rather than revealing that an upstream might. It reads the request namespace
 // from the [meta.Target] that [PeekInterceptor] resolved, asks d for the
 // upstream, and hands the stream to the Target's handler with the first frame
-// still buffered and the namespace as outgoing metadata.
+// still buffered and the request's [namespace.Identity] on its context.
 func Handler(d Director, a services.Allowlist) grpc.StreamHandler {
 	return func(srv any, serverStream grpc.ServerStream) error {
 		ctx := serverStream.Context()
@@ -68,16 +71,24 @@ func Handler(d Director, a services.Allowlist) grpc.StreamHandler {
 			return err
 		}
 
-		// The namespace travels as outgoing metadata so the handler can carry it on
-		// to the upstream without re-parsing the payload. It is set, not appended,
-		// and outgoing values win over the caller's, so a client-supplied value
-		// cannot influence routing downstream.
-		return target.Handle(srv, &routedStream{
-			ServerStream: serverStream,
-			ctx:          meta.WithNamespace(ctx, peeked.Namespace),
-		})
+		// Without a binding no later stage could map the namespace, so the request
+		// would reach the upstream under the wrong name.
+		if target.Binding == nil {
+			return status.Errorf(codes.Internal, "router: upstream %q has no namespace binding", target.Upstream)
+		}
+
+		// The identity is bound once here, from the namespace the router read, as a
+		// context value a client cannot forge. A request naming no namespace gets
+		// none rather than one built from an empty name.
+		rs := &routedStream{ServerStream: serverStream, ctx: ctx}
+		if peeked.Namespace != "" {
+			rs.id = target.Binding.Identify(peeked.Namespace)
+			rs.ctx = namespace.With(rs.ctx, &rs.id)
+		}
+
+		return target.Handle(srv, rs)
 	}
 }
 
-// Context returns the context carrying the resolved namespace.
+// Context returns the context carrying the request's namespace identity.
 func (s *routedStream) Context() context.Context { return s.ctx }

@@ -13,7 +13,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/proxy/internal/proxy"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/codec"
 )
 
@@ -258,7 +257,7 @@ func sendFailure(t *testing.T, opts proxy.CodecOptions, f *failurepb.Failure) (*
 
 	req := &workflowservice.RespondActivityTaskFailedRequest{Failure: f}
 	resp := &workflowservice.RespondActivityTaskFailedResponse{}
-	ctx := meta.WithNamespace(t.Context(), failureNS)
+	ctx := withIdentity(t.Context(), failureNS, failureNS, failureNS)
 	require.NoError(t, interceptor(ctx, "/svc/RespondActivityTaskFailed", req, resp, nil, invoker))
 
 	return codecs, sent
@@ -286,7 +285,7 @@ func receiveFailure(t *testing.T, opts proxy.CodecOptions, f *failurepb.Failure)
 
 	req := &workflowservice.GetWorkflowExecutionHistoryRequest{}
 	resp := &workflowservice.GetWorkflowExecutionHistoryResponse{}
-	ctx := meta.WithNamespace(t.Context(), failureNS)
+	ctx := withIdentity(t.Context(), failureNS, failureNS, failureNS)
 	require.NoError(t, interceptor(ctx, "/svc/GetWorkflowExecutionHistory", req, resp, nil, invoker))
 
 	return resp.GetHistory().GetEvents()[0].GetActivityTaskFailedEventAttributes().GetFailure()

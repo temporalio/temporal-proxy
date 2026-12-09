@@ -13,7 +13,6 @@ import (
 
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/proxy"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/logger"
 	"go.temporal.io/proxy/pkg/logger/tag"
 )
@@ -33,14 +32,13 @@ func TestDynamicResolverResolve(t *testing.T) {
 	var got proxy.RouteData
 	res := proxy.NewDynamicResolver(
 		prepared(t, up),
-		proxy.WithRemoteNamespacer(func(s string) string { return s + "-remote" }),
 		proxy.WithOptionsFactory(func(d proxy.RouteData) ([]grpc.DialOption, error) {
 			got = d
 			return []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, nil
 		}),
 	)
 
-	key, target, opts, err := res.Resolve(meta.WithNamespace(t.Context(), "orders"))
+	key, target, opts, err := res.Resolve(withIdentity(t.Context(), "orders", "orders-remote", "orders-remote"))
 	require.NoError(t, err)
 
 	require.Equal(t, "orders-remote.acme.example:7233", target)
@@ -78,7 +76,7 @@ func TestDynamicResolverFailsLoudOnOptionsError(t *testing.T) {
 		}),
 	)
 
-	_, _, _, err := res.Resolve(meta.WithNamespace(t.Context(), "orders"))
+	_, _, _, err := res.Resolve(withIdentity(t.Context(), "orders", "orders", "orders"))
 	require.Error(t, err)
 	require.Equal(t, codes.Internal, status.Code(err))
 	require.ErrorContains(t, err, "failed to build dial options")
@@ -114,7 +112,7 @@ func TestDynamicResolverRejectsInvalidAddresses(t *testing.T) {
 
 			res := proxy.NewDynamicResolver(prepared(t, upstreamWith("u", tt.host, "")))
 
-			_, _, _, err := res.Resolve(meta.WithNamespace(t.Context(), "orders"))
+			_, _, _, err := res.Resolve(withIdentity(t.Context(), "orders", "orders", "orders"))
 			if tt.wantErr {
 				require.Error(t, err)
 				require.Equal(t, codes.Internal, status.Code(err))
@@ -160,7 +158,7 @@ func TestDynamicResolverRequiresPlainHosts(t *testing.T) {
 
 			res := proxy.NewDynamicResolver(prepared(t, upstreamWith("u", tt.hostPort, tt.serverName)))
 
-			_, _, _, err := res.Resolve(meta.WithNamespace(t.Context(), tt.namespace))
+			_, _, _, err := res.Resolve(withIdentity(t.Context(), tt.namespace, tt.namespace, tt.namespace))
 			require.Error(t, err)
 			require.Equal(t, codes.Internal, status.Code(err))
 			require.ErrorContains(t, err, tt.wantErr)
@@ -186,11 +184,10 @@ func TestDynamicResolverLogsDebugEntry(t *testing.T) {
 	log := logger.NewTestLogger()
 	res := proxy.NewDynamicResolver(
 		prepared(t, up),
-		proxy.WithRemoteNamespacer(func(s string) string { return s + "-remote" }),
 		proxy.WithResolverLogger(log),
 	)
 
-	_, _, _, err := res.Resolve(meta.WithNamespace(t.Context(), "orders"))
+	_, _, _, err := res.Resolve(withIdentity(t.Context(), "orders", "orders-remote", "orders-remote"))
 	require.NoError(t, err)
 
 	require.True(t, log.ContainsEntry(
@@ -204,11 +201,24 @@ func TestDynamicResolverLogsDebugEntry(t *testing.T) {
 	))
 }
 
+func TestDynamicResolverIgnoresTheInternalNamespaceHeader(t *testing.T) {
+	t.Parallel()
+
+	// The namespace comes only from the identity the router binds. A header a
+	// client could have sent must not reach the template.
+	res := proxy.NewDynamicResolver(prepared(t, upstreamWith("u", "ns{{ .LocalNamespace }}.acme.example:7233", "")))
+	ctx := metadata.AppendToOutgoingContext(t.Context(), "x-temporal-proxy-namespace", "forged")
+
+	_, target, _, err := res.Resolve(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "ns.acme.example:7233", target)
+}
+
 func TestDynamicResolverNoLoggerNoPanic(t *testing.T) {
 	t.Parallel()
 
 	res := proxy.NewDynamicResolver(prepared(t, upstreamWith("u", "host:7233", "")))
-	_, _, _, err := res.Resolve(meta.WithNamespace(t.Context(), "orders"))
+	_, _, _, err := res.Resolve(withIdentity(t.Context(), "orders", "orders", "orders"))
 	require.NoError(t, err)
 }
 

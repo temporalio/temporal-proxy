@@ -8,22 +8,39 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"go.temporal.io/proxy/internal/dataplane/dataplanetest"
-	"go.temporal.io/proxy/internal/transport/meta"
 )
 
-func TestGatewayOverridesAClientSuppliedNamespaceHeader(t *testing.T) {
+// internalNamespaceHeader is the header the proxy once used to carry a
+// request's namespace internally. No upstream may receive it.
+const internalNamespaceHeader = "x-temporal-proxy-namespace"
+
+func TestGatewayDoesNotForwardTheInternalNamespaceHeader(t *testing.T) {
 	t.Parallel()
 
-	// Guard: the namespace header is trusted downstream of the gateway. Templated
-	// upstreams resolve their host from it and payload encryption picks its key
-	// by it, so a client sending its own must not get it past the gateway, which
-	// stamps the namespace it read from the request instead.
+	// The namespace travels inside the proxy as a context value. The header the
+	// proxy once used for it is reserved, so one a client forges is dropped
+	// rather than relayed under the proxy's name.
 	up := dataplanetest.NewUpstream(t)
 	f := dataplanetest.Start(t, dataplanetest.Config(up))
 
-	ctx := metadata.AppendToOutgoingContext(f.Context(), meta.NamespaceHeader, "forged")
+	ctx := metadata.AppendToOutgoingContext(f.Context(), internalNamespaceHeader, "forged")
 	_, err := f.Client().QueryWorkflow(ctx, &workflowservice.QueryWorkflowRequest{Namespace: "orders"})
 	require.NoError(t, err)
 
-	require.Equal(t, []string{"orders"}, up.Metadata().Get(meta.NamespaceHeader))
+	require.Empty(t, up.Metadata().Get(internalNamespaceHeader))
+}
+
+func TestGatewayOverwritesADisagreeingNamespaceHeader(t *testing.T) {
+	t.Parallel()
+
+	// Routing and auth use the body namespace, and an upstream authorizes on
+	// temporal-namespace, so the two must agree by the time the request leaves.
+	up := dataplanetest.NewUpstream(t)
+	f := dataplanetest.Start(t, dataplanetest.Config(up))
+
+	ctx := metadata.AppendToOutgoingContext(f.Context(), "temporal-namespace", "billing")
+	_, err := f.Client().QueryWorkflow(ctx, &workflowservice.QueryWorkflowRequest{Namespace: "orders"})
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"orders"}, up.Metadata().Get("temporal-namespace"))
 }

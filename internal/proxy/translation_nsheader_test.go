@@ -1,38 +1,82 @@
 package proxy
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	workflowservice "go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	"go.temporal.io/proxy/internal/namespace"
+	"go.temporal.io/proxy/internal/protoutil"
 )
 
-func TestRewriteNamespaceHeader(t *testing.T) {
+// TestTranslationSetsTheNamespaceHeader pins the outgoing temporal-namespace.
+// Mapping the client's value instead of overwriting it fails the disagreeing
+// rows; skipping it when the client sent none fails "identity, no header";
+// requiring configured rules fails "unconfigured rules overwrite".
+func TestTranslationSetsTheNamespaceHeader(t *testing.T) {
 	t.Parallel()
 
-	remote := func(s string) string { return s + ".acct" }
+	suffix := mustRules(t, "", ".acct", nil)
+	orders := &namespace.Identity{Local: "orders", Wire: "orders.acct"}
 
-	t.Run("rewrites the outgoing temporal-namespace header", func(t *testing.T) {
-		t.Parallel()
-		ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs(temporalNamespaceHeader, "ns1"))
+	cases := []struct {
+		name   string
+		rules  namespace.Rules
+		id     *namespace.Identity
+		client []string
+		want   []string
+	}{
+		{name: "identity overwrites a disagreeing header", rules: suffix, id: orders, client: []string{"billing"}, want: []string{"orders.acct"}},
+		{name: "identity, no header", rules: suffix, id: orders, want: []string{"orders.acct"}},
+		{name: "identity keeps an agreeing header", rules: suffix, id: orders, client: []string{"orders.acct"}, want: []string{"orders.acct"}},
+		{name: "no identity maps header", rules: suffix, client: []string{"billing"}, want: []string{"billing.acct"}},
+		{name: "no identity, no header", rules: suffix},
+		{
+			name:   "unconfigured rules overwrite",
+			id:     &namespace.Identity{Local: "orders", Wire: "orders"},
+			client: []string{"billing"},
+			want:   []string{"orders"},
+		},
+		{name: "unconfigured rules leave a header alone", client: []string{"billing"}, want: []string{"billing"}},
+	}
 
-		md, ok := metadata.FromOutgoingContext(rewriteNamespaceHeader(ctx, remote))
-		require.True(t, ok)
-		require.Equal(t, []string{"ns1.acct"}, md.Get(temporalNamespaceHeader))
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	t.Run("no-op when the header is absent", func(t *testing.T) {
-		t.Parallel()
-		ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("other", "x"))
+			ctx := t.Context()
+			for _, v := range tc.client {
+				ctx = metadata.AppendToOutgoingContext(ctx, temporalNamespaceHeader, v)
+			}
+			if tc.id != nil {
+				ctx = namespace.With(ctx, tc.id)
+			}
 
-		md, _ := metadata.FromOutgoingContext(rewriteNamespaceHeader(ctx, remote))
-		require.Empty(t, md.Get(temporalNamespaceHeader))
-	})
+			var got []string
+			invoker := func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+				md, _ := metadata.FromOutgoingContext(ctx)
+				got = md.Get(temporalNamespaceHeader)
+				return nil
+			}
 
-	t.Run("no-op when there is no outgoing metadata", func(t *testing.T) {
-		t.Parallel()
+			tr := newNSTranslation(protoutil.NewTranslator(protoregistry.GlobalFiles), tc.rules)
+			req := &workflowservice.StartWorkflowExecutionRequest{}
+			require.NoError(t, tr.unary(ctx, "/svc/Method", req, &workflowservice.StartWorkflowExecutionResponse{}, nil, invoker))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
 
-		_, ok := metadata.FromOutgoingContext(rewriteNamespaceHeader(t.Context(), remote))
-		require.False(t, ok)
-	})
+func mustRules(t *testing.T, prefix, suffix string, overrides []namespace.Override) namespace.Rules {
+	t.Helper()
+
+	r, err := namespace.NewRules(prefix, suffix, overrides)
+	require.NoError(t, err)
+
+	return r
 }

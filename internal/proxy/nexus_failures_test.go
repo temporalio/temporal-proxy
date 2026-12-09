@@ -16,7 +16,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/proxy/internal/proxy"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/codec"
 )
 
@@ -336,7 +335,7 @@ func interceptWith(t *testing.T, codecs *proxy.Codecs, req proto.Message) (*nexu
 		return nil
 	}
 
-	ctx := meta.WithNamespace(t.Context(), failureNS)
+	ctx := withIdentity(t.Context(), failureNS, failureNS, failureNS)
 	err = interceptor(ctx, "/svc/RespondNexusTask", req, &workflowservice.RespondNexusTaskFailedResponse{}, nil, invoker)
 
 	return sent, err

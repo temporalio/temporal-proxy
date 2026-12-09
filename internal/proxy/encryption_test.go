@@ -22,7 +22,6 @@ import (
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/metrics"
 	"go.temporal.io/proxy/internal/proxy"
-	"go.temporal.io/proxy/internal/transport/meta"
 	"go.temporal.io/proxy/pkg/codec"
 	"go.temporal.io/proxy/pkg/crypto"
 )
@@ -84,7 +83,7 @@ func TestEncryptionRoundtrip(t *testing.T) {
 		return nil
 	}
 
-	ctx := meta.WithNamespace(t.Context(), "orders")
+	ctx := withIdentity(t.Context(), "orders", "orders", "orders")
 	require.NoError(t, interceptor(ctx, "/svc/Start", req, resp, nil, invoker))
 
 	require.Len(t, resp.Input.Payloads, len(want))
@@ -148,7 +147,7 @@ func TestEncryptionOpensNexusOperationOutcomes(t *testing.T) {
 				return nil
 			}
 
-			ctx := meta.WithNamespace(t.Context(), "orders")
+			ctx := withIdentity(t.Context(), "orders", "orders", "orders")
 			require.NoError(t, interceptor(ctx, tt.method, &workflowservice.PollNexusOperationExecutionRequest{}, resp, nil, invoker))
 			require.True(t, proto.Equal(want, tt.result(resp)), "result was not opened: %v", tt.result(resp))
 		})
@@ -179,7 +178,7 @@ func TestEncryptionDisabledSkipsOutbound(t *testing.T) {
 		return nil
 	}
 
-	ctx := meta.WithNamespace(t.Context(), "orders")
+	ctx := withIdentity(t.Context(), "orders", "orders", "orders")
 	require.NoError(t, interceptor(ctx, "/svc/Start", req, resp, nil, invoker))
 
 	// Inbound decryption still runs even with sealing disabled.
@@ -199,13 +198,13 @@ func TestEncryptionNamespace(t *testing.T) {
 	}{
 		{
 			name: "namespace from metadata",
-			ctx:  func(t *testing.T) context.Context { return meta.WithNamespace(t.Context(), "orders") },
+			ctx:  func(t *testing.T) context.Context { return withIdentity(t.Context(), "orders", "orders", "orders") },
 			want: "orders",
 		},
 		{
 			name: "namespace appended to outgoing metadata",
 			ctx: func(t *testing.T) context.Context {
-				return metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+				return withIdentity(t.Context(), "ns1", "ns1", "ns1")
 			},
 			want: "ns1",
 		},
@@ -293,7 +292,7 @@ func TestEncryptionRecordsVaultOpsWithMetadataLabels(t *testing.T) {
 	// The namespace reaches this hop as outgoing metadata, but a label is read
 	// from the incoming metadata, which the forwarder's call inherits from the
 	// gateway's request context.
-	ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+	ctx := withIdentity(t.Context(), "ns1", "ns1", "ns1")
 	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("x-tenant", "acme"))
 
 	req := startRequest(&common.Payload{Data: []byte("hi")})
@@ -334,7 +333,7 @@ func TestEncryptionRecordsVaultOps(t *testing.T) {
 	interceptor, err := proxy.CodecInterceptor(proxy.CodecOptions{DecodeLimiter: testLimiter(), ResponseLimit: testResponseLimit, Vault: vault, Encrypt: true, Reporter: reporter})
 	require.NoError(t, err)
 
-	ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+	ctx := withIdentity(t.Context(), "ns1", "ns1", "ns1")
 
 	req := startRequest(&common.Payload{Data: []byte("hi")})
 	resp := &workflowservice.StartWorkflowExecutionRequest{}
@@ -374,7 +373,7 @@ func TestEncryptionBlanksNamespaceLabelWhenDisabled(t *testing.T) {
 	interceptor, err := proxy.CodecInterceptor(proxy.CodecOptions{DecodeLimiter: testLimiter(), ResponseLimit: testResponseLimit, Vault: vault, Encrypt: true, Reporter: reporter})
 	require.NoError(t, err)
 
-	ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+	ctx := withIdentity(t.Context(), "ns1", "ns1", "ns1")
 
 	req := startRequest(&common.Payload{Data: []byte("hi")})
 	resp := &workflowservice.StartWorkflowExecutionRequest{}
@@ -406,7 +405,7 @@ func TestEncryptionSkipsMetricsForPassThrough(t *testing.T) {
 	interceptor, err := proxy.CodecInterceptor(proxy.CodecOptions{DecodeLimiter: testLimiter(), ResponseLimit: testResponseLimit, Vault: vault, Encrypt: true, Reporter: reporter})
 	require.NoError(t, err)
 
-	ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+	ctx := withIdentity(t.Context(), "ns1", "ns1", "ns1")
 
 	req := startRequest(&common.Payload{Data: []byte("hi")})
 	resp := &workflowservice.StartWorkflowExecutionRequest{}
@@ -455,7 +454,7 @@ func TestEncryptionSkipsListedEncodings(t *testing.T) {
 		return nil
 	}
 
-	ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+	ctx := withIdentity(t.Context(), "ns1", "ns1", "ns1")
 	resp := &workflowservice.StartWorkflowExecutionRequest{}
 	require.NoError(t, interceptor(ctx, "/method", startRequest(workerSealed), resp, nil, invoker))
 
@@ -506,7 +505,7 @@ func TestEncryptionSkipsListedEncodingsWhenCompressing(t *testing.T) {
 		return nil
 	}
 
-	ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+	ctx := withIdentity(t.Context(), "ns1", "ns1", "ns1")
 	resp := &workflowservice.StartWorkflowExecutionRequest{}
 	require.NoError(t, interceptor(ctx, "/method", startRequest(workerSealed), resp, nil, invoker))
 
@@ -554,7 +553,7 @@ func TestEncryptionUnknownKey(t *testing.T) {
 			require.NoError(t, err)
 
 			theirs := sealedPayload(t, testPayload("json/plain", `"x"`))
-			ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+			ctx := withIdentity(t.Context(), "ns1", "ns1", "ns1")
 			resp := &workflowservice.StartWorkflowExecutionRequest{}
 			err = interceptor(ctx, "/method", startRequest(), resp, nil, respondWith(theirs))
 
@@ -661,7 +660,7 @@ func TestEncryptionCountsUnboundOpens(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			ctx := metadata.AppendToOutgoingContext(t.Context(), meta.NamespaceHeader, "ns1")
+			ctx := withIdentity(t.Context(), "ns1", "ns1", "ns1")
 			resp := &workflowservice.StartWorkflowExecutionRequest{}
 			_ = interceptor(ctx, "/method", startRequest(), resp, nil, respondWith(tc.payload(t)))
 
