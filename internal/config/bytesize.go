@@ -35,27 +35,28 @@ type ByteSize int64
 
 // ParseByteSize parses a whole, non-negative number of bytes with an optional
 // unit suffix: B, the decimal KB, MB, and GB, or the binary KiB, MiB, and GiB.
+// Errors never quote s, which may hold an expanded ${VAR}.
 func ParseByteSize(s string) (ByteSize, error) {
 	s = strings.TrimSpace(s)
 	digits := strings.TrimLeft(s, "0123456789")
 	num, unit := s[:len(s)-len(digits)], strings.TrimSpace(digits)
 
 	if num == "" {
-		return 0, fmt.Errorf("%w %q: expected a whole number with an optional unit, like 128MiB", errInvalidByteSize, s)
+		return 0, fmt.Errorf("%w: expected a whole number with an optional unit, like 128MiB", errInvalidByteSize)
 	}
 
 	mult, ok := byteUnits[unit]
 	if !ok {
 		if strings.ContainsAny(unit, ".-") {
-			return 0, fmt.Errorf("%w %q: expected a whole number with an optional unit, like 128MiB", errInvalidByteSize, s)
+			return 0, fmt.Errorf("%w: expected a whole number with an optional unit, like 128MiB", errInvalidByteSize)
 		}
 
-		return 0, fmt.Errorf("%w %q: unknown unit %q, expected one of B, KB, MB, GB, KiB, MiB, GiB", errInvalidByteSize, s, unit)
+		return 0, fmt.Errorf("%w: unknown unit, expected one of B, KB, MB, GB, KiB, MiB, GiB (case sensitive)", errInvalidByteSize)
 	}
 
 	n, err := strconv.ParseInt(num, 10, 64)
 	if err != nil || n > math.MaxInt64/mult {
-		return 0, fmt.Errorf("%w %q: overflows a 64-bit size", errInvalidByteSize, s)
+		return 0, fmt.Errorf("%w: overflows a 64-bit size", errInvalidByteSize)
 	}
 
 	return ByteSize(n * mult), nil
