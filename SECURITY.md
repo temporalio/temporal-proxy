@@ -2,8 +2,9 @@
 
 ## Supported versions
 
-This project is pre-1.0 and under active development. Only the latest commit on `main` is supported. There are no
-backported security releases.
+Security fixes are released for the latest minor version and the two before it. For example, while `v1.3` is the
+latest minor, `v1.3.x`, `v1.2.x`, and `v1.1.x` receive patches. Older versions are unsupported; upgrade to a supported
+minor to pick up a fix.
 
 ## Reporting a vulnerability
 
