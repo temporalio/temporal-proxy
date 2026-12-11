@@ -177,6 +177,11 @@ func TestKeyFactory_Create_ProviderLabel(t *testing.T) {
 			uri:          "azurekeyvault://vault.vault.azure.net/keys/k/v",
 			wantProvider: "azure",
 		},
+		{
+			name:         "azurekeyvault+versioned",
+			uri:          "azurekeyvault+versioned://vault.vault.azure.net/keys/k",
+			wantProvider: "azure",
+		},
 	}
 
 	for _, tt := range tests {
@@ -312,10 +317,11 @@ func TestProviderForScheme(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]string{
-		"awskms":        "aws",
-		"gcpkms":        "gcp",
-		"azurekeyvault": "azure",
-		"testing":       "testing",
+		"awskms":                  "aws",
+		"gcpkms":                  "gcp",
+		"azurekeyvault":           "azure",
+		"testing":                 "testing",
+		"azurekeyvault+versioned": "azure",
 		// crypto rewrites testing:// keys to base64key://, so both must report the
 		// same provider.
 		"base64key": "testing",

@@ -51,21 +51,25 @@ type (
 	}
 )
 
-// NewKeyFactory returns a KeyFactory that serves [DefaultSchemes] with
-// [NewCloudKey], then applies opts in order, so [WithKeyFactoryFuncForScheme]
-// can replace any default as well as add schemes. Importing this package links
-// in the driver for each default scheme:
+// NewKeyFactory returns a KeyFactory that serves [DefaultSchemes], then applies
+// opts in order, so [WithKeyFactoryFuncForScheme] can replace any default as
+// well as add schemes. Importing this package links in the driver for each
+// default scheme:
 //
-//	awskms://         AWS KMS
-//	azurekeyvault://  Azure Key Vault
-//	gcpkms://         Google Cloud KMS
-//	testing://        a local in-process key, for tests and local runs only
+//	awskms://                   AWS KMS
+//	azurekeyvault://            Azure Key Vault, a pinned version or, unpinned, the latest
+//	azurekeyvault+versioned://  Azure Key Vault, rotated in place ([NewAzureVersionedKey])
+//	gcpkms://                   Google Cloud KMS
+//	testing://                  a local in-process key, for tests and local runs only
+//
+// Every scheme but azurekeyvault+versioned is opened with [NewCloudKey].
 func NewKeyFactory(opts ...KeyFactoryOption) *KeyFactory {
 	schemes := DefaultSchemes()
 	funcs := make(map[string]KeyFactoryFunc, len(schemes))
 	for _, s := range schemes {
 		funcs[s] = NewCloudKey
 	}
+	funcs[azureVersionedScheme] = NewAzureVersionedKey
 
 	f := &KeyFactory{funcs: funcs}
 	for _, opt := range opts {
@@ -76,7 +80,7 @@ func NewKeyFactory(opts ...KeyFactoryOption) *KeyFactory {
 }
 
 // NewCloudKey opens the cloud KMS key addressed by uri, which must use one of
-// the schemes listed in [NewKeyFactory]. Close the returned key when it is no
+// the gocloud schemes listed in [NewKeyFactory]. Close the returned key when it is no
 // longer needed; a [KEKRegistry] does that for the keys it holds. The key's ID
 // is uri, except for the testing scheme.
 //
@@ -124,14 +128,15 @@ func WithKeyFactoryFuncForScheme(scheme string, fn KeyFactoryFunc) KeyFactoryOpt
 	})
 }
 
-// DefaultSchemes lists the URI schemes a [KeyFactory] serves with [NewCloudKey]
-// before any option is applied, lowercased as [KeyFactory.Create] matches them,
+// DefaultSchemes lists the URI schemes a [KeyFactory] serves before any option
+// is applied, lowercased as [KeyFactory.Create] matches them,
 // for validating a key URI ahead of opening it. Each call returns a fresh slice
 // the caller may modify.
 func DefaultSchemes() []string {
 	return []string{
 		"awskms",
 		"azurekeyvault",
+		azureVersionedScheme,
 		"gcpkms",
 		"testing",
 	}

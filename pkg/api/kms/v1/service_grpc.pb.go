@@ -29,10 +29,10 @@ const (
 //
 // EncryptionService is the contract for a pluggable Key Management Service (KMS)
 // provider. The proxy ships with built-in providers backed by cloud KMS
-// (awskms, azurekeyvault, gcpkms) and a local testing key. An operator who
-// needs a backend the proxy does not support natively (for example, an on-prem
-// HSM or an internal key service) can instead run their own provider as a gRPC
-// server implementing this service and point the proxy at it.
+// (awskms, azurekeyvault, azurekeyvault+versioned, gcpkms) and a local testing
+// key. An operator who needs a backend the proxy does not support natively (for
+// example, an on-prem HSM or an internal key service) can instead run their own
+// provider as a gRPC server implementing this service and point the proxy at it.
 //
 // The service plays the role of a Key Encryption Key (KEK): it wraps and unwraps
 // the data encryption keys (DEKs) the proxy uses to seal payloads. It operates
@@ -82,10 +82,10 @@ func (c *encryptionServiceClient) Decrypt(ctx context.Context, in *DecryptReques
 //
 // EncryptionService is the contract for a pluggable Key Management Service (KMS)
 // provider. The proxy ships with built-in providers backed by cloud KMS
-// (awskms, azurekeyvault, gcpkms) and a local testing key. An operator who
-// needs a backend the proxy does not support natively (for example, an on-prem
-// HSM or an internal key service) can instead run their own provider as a gRPC
-// server implementing this service and point the proxy at it.
+// (awskms, azurekeyvault, azurekeyvault+versioned, gcpkms) and a local testing
+// key. An operator who needs a backend the proxy does not support natively (for
+// example, an on-prem HSM or an internal key service) can instead run their own
+// provider as a gRPC server implementing this service and point the proxy at it.
 //
 // The service plays the role of a Key Encryption Key (KEK): it wraps and unwraps
 // the data encryption keys (DEKs) the proxy uses to seal payloads. It operates

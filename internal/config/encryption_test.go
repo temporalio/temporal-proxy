@@ -468,6 +468,10 @@ func TestConfig_ValidateExtensionKeyReferences(t *testing.T) {
 			encryption: config.Encryption{Default: policy("awskms:///arn:aws:kms:us-east-1:932528106278:key/8be0dcc5")},
 		},
 		{
+			name:       "a versioned azure key is a built-in scheme",
+			encryption: config.Encryption{Default: policy("azurekeyvault+versioned://v.vault.azure.net/keys/k")},
+		},
+		{
 			name:       "a non-extension uri with a host is not treated as a reference",
 			encryption: config.Encryption{Default: policy("awskms://alias/payments")},
 		},
