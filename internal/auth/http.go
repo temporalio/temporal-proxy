@@ -109,11 +109,43 @@ func defaultRejectionStatus(c codes.Code) int {
 // headerMetadata converts HTTP headers into gRPC metadata, which is what an
 // Authenticator reads. metadata.MD.Set lowercases each key, matching how an
 // authenticator names the header it wants.
+//
+// Headers that describe the inbound connection or how its message is framed are
+// left out, see [isTransportHeader]. They say nothing about the caller, and an
+// Authenticator that forwards its metadata on a gRPC call of its own, as
+// external authentication does, would otherwise send them as headers of that
+// call.
 func headerMetadata(h http.Header) metadata.MD {
 	md := metadata.MD{}
 	for key, values := range h {
+		if isTransportHeader(key) {
+			continue
+		}
+
 		md.Set(key, values...)
 	}
 
 	return md
+}
+
+// isTransportHeader reports whether key belongs to the HTTP connection or
+// message it arrived on rather than to the request itself. Content-Length counts
+// the bytes of the inbound body, so on any other message it is a length that
+// message does not have, which HTTP/2 calls malformed (RFC 9113, section 8.1.1).
+// The rest are the connection-specific headers HTTP/2 forbids outright (section
+// 8.2.2). An extension server whose HTTP/2 stack enforces either rule refuses the
+// call before its handler runs, and grpc-go's own server enforces the one on
+// Connection.
+func isTransportHeader(key string) bool {
+	switch http.CanonicalHeaderKey(key) {
+	case "Content-Length",
+		"Connection",
+		"Keep-Alive",
+		"Proxy-Connection",
+		"Transfer-Encoding",
+		"Upgrade":
+		return true
+	default:
+		return false
+	}
 }
