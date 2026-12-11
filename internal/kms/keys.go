@@ -33,11 +33,12 @@ const (
 // scheme itself. A scheme that is absent is used as its own label, so a backend
 // added to crypto still reports something usable.
 var providerMap = map[string]string{
-	"awskms":        "aws",
-	"gcpkms":        "gcp",
-	"azurekeyvault": "azure",
-	"base64key":     "testing",
-	"testing":       "testing",
+	"awskms":                  "aws",
+	"gcpkms":                  "gcp",
+	"azurekeyvault":           "azure",
+	"azurekeyvault+versioned": "azure",
+	"base64key":               "testing",
+	"testing":                 "testing",
 }
 
 type (

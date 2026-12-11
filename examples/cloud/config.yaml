@@ -70,7 +70,7 @@ upstreams:
 # The key below is a throwaway local test key: the "testing://" scheme holds the
 # key material in the config itself with no cloud KMS, which is fine for a toy but
 # never for real data. In production, point uri at a KMS key instead (awskms://,
-# azurekeyvault://, or gcpkms://).
+# azurekeyvault+versioned://, or gcpkms://).
 #
 # encryption:
 #   enabled: true

@@ -21,10 +21,11 @@ func TestNewKeyFactory_DefaultSchemes(t *testing.T) {
 	// scheme added there without a fixture here fails loudly instead of quietly
 	// going untested.
 	uris := map[string]string{
-		"awskms":        "awskms://alias/some-key",
-		"azurekeyvault": "azurekeyvault://vault.vault.azure.net/keys/k/v",
-		"gcpkms":        "gcpkms://projects/p/locations/l/keyRings/r/cryptoKeys/k",
-		"testing":       "testing://",
+		"awskms":                  "awskms://alias/some-key",
+		"azurekeyvault":           "azurekeyvault://vault.vault.azure.net/keys/k/v",
+		"azurekeyvault+versioned": "azurekeyvault+versioned://vault.vault.azure.net/keys/k",
+		"gcpkms":                  "gcpkms://projects/p/locations/l/keyRings/r/cryptoKeys/k",
+		"testing":                 "testing://",
 	}
 	for _, scheme := range crypto.DefaultSchemes() {
 		uri, ok := uris[scheme]
@@ -309,7 +310,7 @@ func TestWithKeyFactoryFuncForScheme_OpenerErrorReachesTheCaller(t *testing.T) {
 func TestDefaultSchemes(t *testing.T) {
 	t.Parallel()
 
-	require.Equal(t, []string{"awskms", "azurekeyvault", "gcpkms", "testing"}, crypto.DefaultSchemes())
+	require.Equal(t, []string{"awskms", "azurekeyvault", "azurekeyvault+versioned", "gcpkms", "testing"}, crypto.DefaultSchemes())
 
 	for _, scheme := range crypto.DefaultSchemes() {
 		// Create looks schemes up in the form url.Parse hands back, so a default

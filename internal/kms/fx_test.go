@@ -376,6 +376,76 @@ func TestModule_ZeroCacheSizeDisablesTheCache(t *testing.T) {
 	require.Zero(t, hits.GetMetric()[0].GetCounter().GetValue(), "there is no cache to hit")
 }
 
+func TestModule_WarnsOnUnversionedAzureKeys(t *testing.T) {
+	t.Parallel()
+
+	const (
+		wrapMsg = "Azure Key Vault key has no pinned version; DEKs it wraps stop unwrapping once the key " +
+			"rotates. Use azurekeyvault+versioned:// for new DEKs, and do not rotate this key while " +
+			"payloads it wrapped are retained"
+		decryptMsg = "Azure Key Vault decrypt key has no pinned version; it unwraps DEKs only while the " +
+			"version that wrapped them is the latest, so do not rotate this key while those payloads " +
+			"are retained"
+	)
+
+	withURI := func(raw string) func(t *testing.T) *config.Config {
+		return func(t *testing.T) *config.Config {
+			p := keyPolicy(t, 1)
+			p.URI = *mustParse(t, raw)
+			return encryptionConfig(false, p)
+		}
+	}
+
+	withDecryptURI := func(raw string) func(t *testing.T) *config.Config {
+		return func(t *testing.T) *config.Config {
+			p := keyPolicy(t, 1)
+			p.DecryptURIs = []url.URL{*mustParse(t, raw)}
+			return encryptionConfig(false, p)
+		}
+	}
+
+	tests := []struct {
+		name string
+		cfg  func(t *testing.T) *config.Config
+		want string
+	}{
+		{name: "unversioned default", cfg: withURI("azurekeyvault://v.vault.azure.net/keys/k"), want: wrapMsg},
+		{
+			name: "unversioned override with trailing slash",
+			cfg: func(t *testing.T) *config.Config {
+				cfg := encryptionConfig(false, keyPolicy(t, 1))
+				p := keyPolicy(t, 2)
+				p.URI = *mustParse(t, "azurekeyvault://v.vault.azure.net/keys/k/")
+				cfg.Encryption.Overrides = map[string]config.KeyPolicy{"billing": p}
+				return cfg
+			},
+			want: wrapMsg,
+		},
+		{name: "pinned version", cfg: withURI("azurekeyvault://v.vault.azure.net/keys/k/abc123")},
+		{
+			name: "unversioned decrypt-only key",
+			cfg:  withDecryptURI("azurekeyvault://v.vault.azure.net/keys/k"),
+			want: decryptMsg,
+		},
+		{name: "pinned decrypt-only key", cfg: withDecryptURI("azurekeyvault://v.vault.azure.net/keys/k/abc123")},
+		{name: "versioned scheme", cfg: withURI("azurekeyvault+versioned://v.vault.azure.net/keys/k")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			log := logger.NewTestLogger()
+			_, err := buildVault(t, tt.cfg(t), log, nil)
+			require.NoError(t, err)
+
+			for _, msg := range []string{wrapMsg, decryptMsg} {
+				require.Equal(t, msg == tt.want, log.Contains(msg), msg)
+			}
+		})
+	}
+}
+
 // encryptionConfig builds a Config whose encryption is governed by policy.
 func encryptionConfig(enabled bool, policy config.KeyPolicy) *config.Config {
 	return &config.Config{Encryption: config.Encryption{

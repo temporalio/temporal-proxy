@@ -11,9 +11,9 @@ type (
 	// extension APIs under api/: api.kms.v1.EncryptionService, the pluggable Key
 	// Encryption Key provider, or api.auth.v1.AuthService, the pluggable inbound
 	// authenticator. The proxy has built-in KMS providers (awskms, azurekeyvault,
-	// gcpkms) and authenticators; an extension server is how an operator plugs in
-	// a backend the proxy does not support natively, such as an on-prem HSM, an
-	// internal key service, or an in-house identity system.
+	// azurekeyvault+versioned, gcpkms) and authenticators; an extension server is
+	// how an operator plugs in a backend the proxy does not support natively, such
+	// as an on-prem HSM, an internal key service, or an in-house identity system.
 	//
 	// Name identifies the server so other blocks can reference it, and must be
 	// unique across the list. Credentials, when set, attach per-request
