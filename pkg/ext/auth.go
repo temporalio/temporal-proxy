@@ -50,7 +50,10 @@ type (
 	// the caller sent, so an empty slice means it presented none; its target is
 	// what the call is addressing. A gRPC call sets the target's full_name; an
 	// HTTP request to one of the proxy's route groups, such as the codec server,
-	// leaves it empty and sets http instead. The proxy's own credential to this
+	// leaves it empty and sets http instead. A gRPC call also carries the
+	// namespace, workflow_id, and task_queue its first message
+	// names, each empty when the method does not name it: an empty value means
+	// unknown, so match rules on full_name as well. The proxy's own credential to this
 	// server is not among the credentials and stays in the request metadata.
 	//
 	// Only a Decision of DECISION_ALLOW admits; an unset decision denies. Reason

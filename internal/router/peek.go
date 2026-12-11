@@ -10,17 +10,19 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"go.temporal.io/proxy/internal/protoutil"
 	"go.temporal.io/proxy/internal/rpc"
 	"go.temporal.io/proxy/internal/services"
 	"go.temporal.io/proxy/internal/transport/meta"
 )
 
 type (
-	// Reflector extracts the Temporal namespace from a request. Namespace
-	// receives the full method and the raw bytes of the first request message
-	// and returns the namespace, or "" when it cannot determine one.
+	// Reflector extracts what a request addresses. Attributes receives the full
+	// method and the raw bytes of the first request message and returns the
+	// namespace, workflow ID, workflow type, and task queue it names, each ""
+	// when it cannot determine one.
 	Reflector interface {
-		Namespace(string, []byte) string
+		Attributes(string, []byte) protoutil.Attributes
 	}
 
 	// replayStream overrides Context so a handler sees the [meta.Target] the
@@ -38,7 +40,7 @@ type (
 // PeekInterceptor returns a stream server interceptor that resolves the stream's
 // [meta.Target] before any later stage runs, so authentication and routing decide
 // on the same view of the request. Every stream gets the method it named. For a
-// service a forwards, it also buffers the first client frame, reads the namespace
+// service a forwards, it also buffers the first client frame, reads what it addresses
 // out of it with r, and hands the handler a stream that replays that frame; for
 // any other service it leaves the stream untouched, so whatever serves it reads
 // its own first message.
@@ -76,7 +78,10 @@ func PeekInterceptor(r Reflector, a services.Allowlist) grpc.StreamServerInterce
 
 		replay := &replayStream{ServerStream: ss}
 		if !eof {
-			target.Namespace = r.Namespace(info.FullMethod, first.payload)
+			attrs := r.Attributes(info.FullMethod, first.payload)
+			target.Namespace = attrs.Namespace
+			target.WorkflowID = attrs.WorkflowID
+			target.TaskQueue = attrs.TaskQueue
 			replay.first = first
 		}
 

@@ -152,14 +152,18 @@ func TestAuthSendsTarget(t *testing.T) {
 	a := api.NewAuth(conn, nil)
 
 	target := meta.Target{
-		FullName:  "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution",
-		Namespace: "orders",
+		FullName:   "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution",
+		Namespace:  "orders",
+		WorkflowID: "order-42",
+		TaskQueue:  "orders-q",
 	}
 	require.NoError(t, a.Authenticate(t.Context(), target, metadata.MD{}))
 
 	got := conn.sentTarget(t)
 	require.Equal(t, target.FullName, got.GetFullName())
 	require.Equal(t, target.Namespace, got.GetNamespace())
+	require.Equal(t, target.WorkflowID, got.GetWorkflowId())
+	require.Equal(t, target.TaskQueue, got.GetTaskQueue())
 	require.Nil(t, got.GetHttp(), "a gRPC call carries no HTTP target")
 }
 

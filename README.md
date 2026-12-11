@@ -195,6 +195,10 @@ and then decides each call against them, the two steps Temporal OSS splits acros
 Four tokens show what that buys, including a Worker that cannot reach a second Namespace and an auditor that can read
 history but not start a Workflow.
 
+The [fine-grained authorization example](examples/authz_fine_grained) confines each key to one location: an extension
+server admits only an allow-list of methods, and only for the Workflow IDs and Task Queues that start with the location
+ID, so a leaked store key reaches nothing else and cannot run a bulk operation on the Namespace.
+
 The [Nexus example](examples/nexus) calls one Nexus Operation two ways, from a Workflow and as a standalone Operation,
 with encryption on. The dev server stores the Operation's input and result sealed, while the bookkeeping it routes and
 retries on stays readable.

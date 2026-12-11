@@ -103,7 +103,18 @@ type Target struct {
 	Namespace string `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
 	// http describes an HTTP request to one of the proxy's route groups. It is set
 	// exactly when full_name is empty.
-	Http          *HTTPTarget `protobuf:"bytes,3,opt,name=http,proto3" json:"http,omitempty"`
+	Http *HTTPTarget `protobuf:"bytes,3,opt,name=http,proto3" json:"http,omitempty"`
+	// workflow_id is the ID of the workflow the request names, read from the first
+	// request message like namespace. It is empty when the method names no workflow
+	// (task queue polls, namespace operations), when the request is addressed by
+	// task token or a visibility query instead, or when the proxy does not forward
+	// the method's service. Empty therefore means "unknown", not "a workflow with
+	// no ID": match a workflow-scoped rule against full_name as well.
+	WorkflowId string `protobuf:"bytes,4,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
+	// task_queue is the name of the task queue the request names, such as the one a
+	// workflow is started on or a worker polls. It is empty when the method names
+	// none. Empty means "unknown", as for workflow_id.
+	TaskQueue     string `protobuf:"bytes,6,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -157,6 +168,20 @@ func (x *Target) GetHttp() *HTTPTarget {
 		return x.Http
 	}
 	return nil
+}
+
+func (x *Target) GetWorkflowId() string {
+	if x != nil {
+		return x.WorkflowId
+	}
+	return ""
+}
+
+func (x *Target) GetTaskQueue() string {
+	if x != nil {
+		return x.TaskQueue
+	}
+	return ""
 }
 
 // HTTPTarget is an HTTP request to one of the proxy's route groups, as the proxy
@@ -230,11 +255,15 @@ var File_api_auth_v1_target_proto protoreflect.FileDescriptor
 
 const file_api_auth_v1_target_proto_rawDesc = "" +
 	"\n" +
-	"\x18api/auth/v1/target.proto\x12\vapi.auth.v1\"p\n" +
+	"\x18api/auth/v1/target.proto\x12\vapi.auth.v1\"\xb0\x01\n" +
 	"\x06Target\x12\x1b\n" +
 	"\tfull_name\x18\x01 \x01(\tR\bfullName\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12+\n" +
-	"\x04http\x18\x03 \x01(\v2\x17.api.auth.v1.HTTPTargetR\x04http\"\xb6\x01\n" +
+	"\x04http\x18\x03 \x01(\v2\x17.api.auth.v1.HTTPTargetR\x04http\x12\x1f\n" +
+	"\vworkflow_id\x18\x04 \x01(\tR\n" +
+	"workflowId\x12\x1d\n" +
+	"\n" +
+	"task_queue\x18\x06 \x01(\tR\ttaskQueue\"\xb6\x01\n" +
 	"\n" +
 	"HTTPTarget\x123\n" +
 	"\x05group\x18\x01 \x01(\x0e2\x1d.api.auth.v1.HTTPTarget.GroupR\x05group\x12\x16\n" +
