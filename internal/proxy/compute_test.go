@@ -19,7 +19,7 @@ import (
 )
 
 // TestCodecInterceptorLeavesComputeDetails shows the details of a compute
-// provider and scaler reach the server as the client sent them, neither
+// provider and scaler reach the upstream as the client sent them, neither
 // compressed nor sealed, while every other payload in the same message is both,
 // and come back untouched. Exempting them by type instead of by parent, or only
 // from the encryptor, fails it.
@@ -119,7 +119,7 @@ func TestCodecInterceptorLeavesComputeDetails(t *testing.T) {
 }
 
 // TestCodecInterceptorLeavesInboundComputeDetails shows compute details coming
-// back from the server are left as they are, even when they look sealed, while
+// back from the upstream are left as they are, even when they look sealed, while
 // the version metadata next to them is opened.
 func TestCodecInterceptorLeavesInboundComputeDetails(t *testing.T) {
 	t.Parallel()
