@@ -102,6 +102,9 @@ flowchart LR
 Search attributes are the exception: they are skipped in both directions, so they stay indexed and queryable upstream.
 Compressing them would leave the cluster indexing opaque bytes, which is the same reason encryption skips them.
 
+The `details` of a worker deployment version's compute provider and scaler are skipped the same way, by every codec and
+in both directions. The server reads them itself and hands them to the worker controller, which cannot decode them.
+
 [Memo]:
   https://github.com/temporalio/api/blob/8e0453c3a17693d7abb78853c3ccccf0c632e782/temporal/api/common/v1/message.proto#L53
 [Header]:
@@ -343,6 +346,8 @@ is the number to compare before and after changing algorithm or level.
   Only traffic returning through the proxy is decompressed.
 - **Search attributes are never compressed.** They are skipped in both directions so they remain indexed and queryable
   upstream.
+- **Compute provider and scaler details are never compressed.** The server reads them, so like search attributes they
+  are skipped in both directions, and encryption skips them too.
 - **Decoding is never gated by `enabled`.** Turning compression off stops new payloads from being compressed but does
   not stop decompression, so disabling it never loses access to data already on the wire.
 - **Restart on config change.** The proxy reads compression configuration at startup; changing the algorithm, level,

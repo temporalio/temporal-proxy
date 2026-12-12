@@ -34,7 +34,8 @@ There are a number of goals related to encryption, but most notably it must be:
 
 Non-goals for the initial release:
 
-- Encrypting details that need to be plaintext (e.g. search attributes).
+- Encrypting details that need to be plaintext (e.g. search attributes, or the compute provider and scaler `details`
+  of a worker deployment version, which the server reads).
 - DEK rotation based on number of uses
 
 ## At a glance
