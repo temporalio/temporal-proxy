@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"go.temporal.io/api/common/v1"
+	"go.temporal.io/api/compute/v1"
 	"go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/history/v1"
 	"go.temporal.io/api/nexus/v1"
@@ -247,7 +248,9 @@ func CodecInterceptor(opts CodecOptions) (grpc.UnaryClientInterceptor, error) {
 // and decodes inbound responses. Inbound always decompresses; outbound is
 // skipped entirely, rather than walked for nothing, when no codec encodes.
 //
-// Search attributes are never encoded, so they stay queryable upstream. The
+// Search attributes are never encoded, so they stay queryable upstream. Nor are
+// the details of a worker deployment version's compute provider and scaler, in
+// either direction, since the server reads them (see [serverRead]). The
 // namespace a codec is given is the request's [namespace.Identity]: its Local
 // name selects the key policy, sealed payloads are bound to its Label, and
 // opened payloads must be bound to it unless they sit under a Nexus field that
@@ -459,6 +462,10 @@ func visitPayloads(
 		SkipSearchAttributes: true,
 		ContextHook:          markCrossing,
 		Visitor: func(ctx *proxy.VisitPayloadsContext, payloads []*common.Payload) ([]*common.Payload, error) {
+			if serverRead(ctx.Parent) {
+				return payloads, nil
+			}
+
 			s := scope{check: !crosses(ctx, payloads)}
 			if id := namespace.From(ctx); id != nil {
 				s.ns, s.label = id.Local, id.Label
@@ -466,6 +473,21 @@ func visitPayloads(
 
 			return apply(ctx, s, opts, skip, fn, payloads)
 		},
+	}
+}
+
+// serverRead reports whether parent holds payloads the server reads itself, which
+// must reach it as the SDK's default converter wrote them: the details of a
+// compute provider or scaler, which the server's worker deployment workflows hand
+// to the worker controller. Details is the only payload on either message, so
+// matching the parent matches that field and every other payload stays encoded.
+// The whole chain is skipped, compression included, in both directions.
+func serverRead(parent proto.Message) bool {
+	switch parent.(type) {
+	case *compute.ComputeProvider, *compute.ComputeScaler:
+		return true
+	default:
+		return false
 	}
 }
 
