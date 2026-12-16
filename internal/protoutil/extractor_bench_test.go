@@ -23,11 +23,11 @@ func benchMarshal(b *testing.B, m proto.Message) []byte {
 func BenchmarkExtractor_NamespacedRequest(b *testing.B) {
 	payload := benchMarshal(b, testutils.StartWorkflowRequest())
 	ex := protoutil.NewExtractor(protoregistry.GlobalFiles, protoregistry.GlobalTypes)
-	require.Equal(b, "payments-production", ex.Namespace(startMethod, payload), "warm-up call must extract the namespace")
+	require.Equal(b, "payments-production", ex.Attributes(startMethod, payload).Namespace, "warm-up call must extract the namespace")
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if ns := ex.Namespace(startMethod, payload); ns == "" {
+		if ns := ex.Attributes(startMethod, payload).Namespace; ns == "" {
 			b.Fatal("namespace was not extracted")
 		}
 	}
@@ -39,11 +39,11 @@ func BenchmarkExtractor_NamespacedRequest(b *testing.B) {
 func BenchmarkExtractor_SystemRequest(b *testing.B) {
 	payload := benchMarshal(b, &workflowservice.GetSystemInfoRequest{})
 	ex := protoutil.NewExtractor(protoregistry.GlobalFiles, protoregistry.GlobalTypes)
-	require.Equal(b, "", ex.Namespace(systemMethod, payload))
+	require.Equal(b, "", ex.Attributes(systemMethod, payload).Namespace)
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if ns := ex.Namespace(systemMethod, payload); ns != "" {
+		if ns := ex.Attributes(systemMethod, payload).Namespace; ns != "" {
 			b.Fatal("system request unexpectedly carried a namespace")
 		}
 	}

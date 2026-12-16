@@ -39,14 +39,18 @@ type (
 	}
 
 	// Target is what a request is addressing. A gRPC call sets FullName to its
-	// full method; an HTTP request to a route group sets HTTP instead and leaves
-	// FullName empty. Namespace is "" when the request names none, when its
-	// payload could not be read, or when the gateway does not forward the
-	// method's service and so never read one.
+	// full method; an HTTP request to a route group sets HTTP instead and
+	// leaves FullName empty. Namespace is "" when the request names none, when
+	// its payload could not be read, or when the gateway does not forward the
+	// method's service and so never read one. WorkflowID and TaskQueue are read
+	// from the same payload and are "" for the same reasons, and also when the
+	// method does not name them: only some methods do.
 	Target struct {
-		FullName  string
-		Namespace string
-		HTTP      *HTTPTarget
+		FullName   string
+		Namespace  string
+		WorkflowID string
+		TaskQueue  string
+		HTTP       *HTTPTarget
 	}
 
 	// targetKey keys a Target on a context. It is an unexported type so no other

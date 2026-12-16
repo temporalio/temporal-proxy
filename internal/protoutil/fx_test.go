@@ -28,7 +28,7 @@ func TestModule(t *testing.T) {
 		)
 		require.NoError(t, app.Err())
 		require.NotNil(t, ex)
-		require.Equal(t, "ns-1", ex.Namespace(startMethod, start))
+		require.Equal(t, "ns-1", ex.Attributes(startMethod, start).Namespace)
 	})
 
 	t.Run("supplied Files overrides the default", func(t *testing.T) {
@@ -43,7 +43,7 @@ func TestModule(t *testing.T) {
 		)
 		require.NoError(t, app.Err())
 		require.NotNil(t, ex)
-		require.Equal(t, "", ex.Namespace(startMethod, start))
+		require.Equal(t, "", ex.Attributes(startMethod, start).Namespace)
 	})
 
 	t.Run("provides a translator warmed for the supplied services", func(t *testing.T) {

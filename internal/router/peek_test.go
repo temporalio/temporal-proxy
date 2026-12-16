@@ -35,10 +35,10 @@ type (
 		err     error
 	}
 
-	// peekReflector records what it was asked to reflect and returns a fixed
-	// namespace. The interceptor calls it inline, so no locking is needed.
+	// peekReflector records what it was asked to reflect and returns fixed
+	// attrs. The interceptor calls it inline, so no locking is needed.
 	peekReflector struct {
-		ns      string
+		attrs   TemporalCallAttributes
 		calls   int
 		method  string
 		payload []byte
@@ -54,7 +54,9 @@ func TestPeekInterceptorAttachesTargetAndReplaysFirstFrame(t *testing.T) {
 	first, err := proto.Marshal(&grpc_health_v1.HealthCheckRequest{Service: "abc"})
 	require.NoError(t, err)
 
-	reflector := &peekReflector{ns: "orders"}
+	reflector := &peekReflector{
+		attrs: TemporalCallAttributes{Namespace: "orders", WorkflowID: "order-42", TaskQueue: "orders-q"},
+	}
 	ss := &fakeStream{ctx: t.Context(), recv: []recvStep{{payload: first}}}
 
 	var (
@@ -79,9 +81,14 @@ func TestPeekInterceptorAttachesTargetAndReplaysFirstFrame(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// The Target names the method the stream carried and the namespace the
-	// Reflector read out of its first message.
-	require.Equal(t, meta.Target{FullName: "/test.v1.Echo/Ping", Namespace: "orders"}, gotTarget)
+	// The Target names the method the stream carried and what the Reflector read
+	// out of its first message.
+	require.Equal(t, meta.Target{
+		FullName:   "/test.v1.Echo/Ping",
+		Namespace:  "orders",
+		WorkflowID: "order-42",
+		TaskQueue:  "orders-q",
+	}, gotTarget)
 
 	// The frame the interceptor consumed is handed back to the handler verbatim.
 	require.NoError(t, gotErr)
@@ -99,7 +106,7 @@ func TestPeekInterceptorHalfCloseSkipsReflector(t *testing.T) {
 	// A client that half-closes without sending a message has no payload to read a
 	// namespace from, so the Reflector is never asked and the stream still runs:
 	// a client-streaming call sending zero messages is legal.
-	reflector := &peekReflector{ns: "never-used"}
+	reflector := &peekReflector{attrs: TemporalCallAttributes{Namespace: "never-used"}}
 	ss := &fakeStream{ctx: t.Context(), recv: []recvStep{{err: io.EOF}}}
 
 	var (
@@ -142,7 +149,7 @@ func TestPeekInterceptorSkipsServiceItDoesNotForward(t *testing.T) {
 	first, err := proto.Marshal(&grpc_health_v1.HealthCheckRequest{Service: "abc"})
 	require.NoError(t, err)
 
-	reflector := &peekReflector{ns: "never-used"}
+	reflector := &peekReflector{attrs: TemporalCallAttributes{Namespace: "never-used"}}
 	ss := &fakeStream{ctx: t.Context(), recv: []recvStep{{payload: first}}}
 
 	var (
@@ -293,12 +300,12 @@ func (s *fakeStream) RecvMsg(m any) error {
 	return nil
 }
 
-func (r *peekReflector) Namespace(method string, payload []byte) string {
+func (r *peekReflector) Attributes(method string, payload []byte) TemporalCallAttributes {
 	r.calls++
 	r.method = method
 	r.payload = payload
 
-	return r.ns
+	return r.attrs
 }
 
 func (f allowlistFunc) Allows(service string) bool { return f(service) }

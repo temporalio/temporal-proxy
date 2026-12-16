@@ -60,7 +60,7 @@ func newGateway(p gatewayParams) (*server.Server, error) {
 		server.WithRecoveryHandler(p.Logger, p.ServerReporter.Panic),
 		// Ahead of authentication: it resolves what the request is addressing, and
 		// an authenticator decides on that as well as on the caller's credentials.
-		server.WithStreamInterceptor(router.PeekInterceptor(p.Extractor, p.Allowlist)),
+		server.WithStreamInterceptor(router.PeekInterceptor(router.NewReflector(p.Extractor), p.Allowlist)),
 		server.WithStreamInterceptor(auth.StreamServerInterceptor(p.Auth, p.Logger)),
 		server.WithUnknownServiceHandler(router.Handler(p.Director, p.Allowlist)),
 		server.WithLogger(p.Logger),
