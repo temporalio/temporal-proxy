@@ -218,7 +218,7 @@ func TestUnaryForwardingErrors(t *testing.T) {
 	require.Equal(t, codes.Unimplemented, status.Code(err))
 	requireLabel(t, f, "test_forwarding_unary_errors_total", "tenant", "acme")
 	require.NoError(t, testutil.GatherAndCompare(f.Gatherer(), strings.NewReader(`
-# HELP test_forwarding_unary_errors_total Unary forwarding errors by method, operation and gRPC status code.
+# HELP test_forwarding_unary_errors_total Unary forwarding errors by method, stage and gRPC status code.
 # TYPE test_forwarding_unary_errors_total counter
 test_forwarding_unary_errors_total{code="Internal",method="/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo",stage="receive_request",tenant="acme"} 1
 test_forwarding_unary_errors_total{code="Unimplemented",method="/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue",stage="invoke",tenant="acme"} 1

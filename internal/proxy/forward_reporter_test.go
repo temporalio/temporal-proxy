@@ -58,7 +58,7 @@ func TestUnaryErrorStage(t *testing.T) {
 			}
 
 			require.NoError(t, promtest.GatherAndCompare(reg, strings.NewReader(fmt.Sprintf(`
-# HELP test_forwarding_unary_errors_total Unary forwarding errors by method, operation and gRPC status code.
+# HELP test_forwarding_unary_errors_total Unary forwarding errors by method, stage and gRPC status code.
 # TYPE test_forwarding_unary_errors_total counter
 test_forwarding_unary_errors_total{code="%s",method="%s",stage="%s"} 1
 `, tt.code, method, tt.stage))))

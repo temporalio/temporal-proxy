@@ -24,7 +24,7 @@ func NewForwardingReporter(f *metrics.Factory, labels metrics.MetadataLabels) *F
 		labels: labels,
 		errors: f.NewCounter(prometheus.CounterOpts{
 			Name: "unary_errors_total",
-			Help: "Unary forwarding errors by method, operation and gRPC status code.",
+			Help: "Unary forwarding errors by method, stage and gRPC status code.",
 		}, append([]string{"method", "stage", "code"}, labels.Names()...)),
 	}
 }

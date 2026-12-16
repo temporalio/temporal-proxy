@@ -528,16 +528,17 @@ Namespace binding, and `result="mismatch"` for one `strict` refused for being bo
 | `tls`          | `reloads_total`                    | counter   | `credential`, `result`                            |
 | `tls`          | `cert_expiry_timestamp_seconds`    | gauge     | `credential`, `file`                              |
 
-The unary forwarder increments `tmprl_proxy_forwarding_unary_errors_total` once per returned error. The `stage`
-label identifies the operation that returned it:
+Each per-upstream proxy increments `tmprl_proxy_forwarding_unary_errors_total` once per error returned during unary
+forwarding. The counter aggregates across upstreams. The `stage` label identifies the operation that returned the error:
 
 - `receive_request` reads the buffered request, including decoding it. Earlier gateway read errors are excluded.
 - `invoke` covers the client call, including connection selection and local processing of requests and responses.
 - `relay_header` sets response headers after the call succeeds.
 - `send_response` sends the response message after the call succeeds.
 
-The `code` is the forwarder's gRPC status (nonstandard codes map to `Unknown`). A caller that canceled may see
-a different status. Expected application errors and cancellations count too. Series appear on the first error.
+The `code` is the gRPC status returned by unary forwarding (nonstandard codes map to `Unknown`). A caller that
+canceled may see a different status. Expected application errors and cancellations count too.
+Series appear on the first error.
 Streaming RPCs and requests rejected before unary forwarding are excluded. The server request counter already
 includes these calls, so use the forwarding counter separately to investigate errors by stage.
 
