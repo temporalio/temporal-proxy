@@ -111,6 +111,10 @@ func TestGatewayRecordsRequestMetrics(t *testing.T) {
 	n, err := prometheustest.GatherAndCount(reg, "tmprl_proxy_server_requests_total")
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
+
+	n, err = prometheustest.GatherAndCount(reg, "tmprl_proxy_forwarding_unary_errors_total")
+	require.NoError(t, err)
+	require.Zero(t, n, "a rejected request never reached the forwarder")
 }
 
 // TestGatewayEndToEndAuth proves the inbound authenticator and the router's

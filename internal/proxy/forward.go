@@ -41,6 +41,7 @@ type (
 		methods sync.Map // fullName -> *methodInfo
 		types   protoutil.Types
 
+		reporter      *ForwardingReporter
 		limiter       *DecodeLimiter
 		responseLimit int64
 	}
@@ -128,7 +129,8 @@ func (f *Forwarder) unary(ctx context.Context, method string, mi *methodInfo, ss
 	if err := ss.RecvMsg(req); err != nil {
 		// io.EOF here means the caller half-closed without sending a request, which
 		// is a client error rather than a clean end of stream.
-		return rpc.StatusError("proxy: reading the request failed", err)
+		err = rpc.StatusError("proxy: reading the request failed", err)
+		return f.failure(ss.Context(), method, "receive_request", err)
 	}
 
 	if f.limiter != nil {
@@ -150,17 +152,19 @@ func (f *Forwarder) unary(ctx context.Context, method string, mi *methodInfo, ss
 	}
 
 	if callErr != nil {
-		return callErr
+		return f.failure(ss.Context(), method, "invoke", callErr)
 	}
 
 	if len(header) > 0 {
 		if err := ss.SetHeader(header); err != nil {
-			return rpc.StatusError("proxy: relaying the response header failed", err)
+			err = rpc.StatusError("proxy: relaying the response header failed", err)
+			return f.failure(ss.Context(), method, "relay_header", err)
 		}
 	}
 
 	if err := ss.SendMsg(resp); err != nil {
-		return rpc.StatusError("proxy: sending the response failed", err)
+		err = rpc.StatusError("proxy: sending the response failed", err)
+		return f.failure(ss.Context(), method, "send_response", err)
 	}
 
 	return nil
