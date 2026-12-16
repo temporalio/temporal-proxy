@@ -479,7 +479,7 @@ how series are labeled:
 
 Every name below is prefixed with the metric prefix and its subsystem, so `requests_total` in the `server` subsystem is
 exposed as `tmprl_proxy_server_requests_total` by default. Each configured metadata label is added to the series
-emitted while serving a request: the `server`, `router`, and `compression` series, `vault_ops`, `vault_unbound_opens`,
+emitted while serving a request: the `server`, `router`, `forwarding`, and `compression` series, `vault_ops`, `vault_unbound_opens`,
 and `vault_namespace_mismatches`. The KEK and
 DEK series do not carry them, because they are emitted off the request path where no metadata is in scope to read.
 Neither do `vault_ops`, `vault_unbound_opens`, or `vault_namespace_mismatches` when the operation came from the codec
@@ -502,6 +502,7 @@ Namespace binding, and `result="mismatch"` for one `strict` refused for being bo
 | `server`       | `requests_total`                   | counter   | `method`, `code`                                  |
 | `server`       | `request_duration_seconds`         | histogram | `method`                                          |
 | `server`       | `panics_total`                     | counter   | `method`                                          |
+| `forwarding`   | `unary_errors_total`               | counter   | `method`, `stage`, `code`                         |
 | `router`       | `decisions_total`                  | counter   | `upstream`, `outcome`                             |
 | `router`       | `forwarding_errors_total`          | counter   | `upstream`, `reason`                              |
 | `namespace`    | `override_info`                    | gauge     | `upstream`, `local_namespace`, `remote_namespace` |
@@ -526,6 +527,19 @@ Namespace binding, and `result="mismatch"` for one `strict` refused for being bo
 | `codec_server` | `request_duration_seconds`         | histogram | `route`                                           |
 | `tls`          | `reloads_total`                    | counter   | `credential`, `result`                            |
 | `tls`          | `cert_expiry_timestamp_seconds`    | gauge     | `credential`, `file`                              |
+
+The unary forwarder increments `tmprl_proxy_forwarding_unary_errors_total` once per returned error. The `stage`
+label identifies the operation that returned it:
+
+- `receive_request` reads the buffered request, including decoding it. Earlier gateway read errors are excluded.
+- `invoke` covers the entire client call, including connection selection and local processing of the response.
+- `relay_header` sets response headers after the call succeeds.
+- `send_response` sends the response message after the call succeeds.
+
+The `code` is the forwarder's gRPC status (nonstandard codes map to `Unknown`). A caller that canceled may see
+a different status. Expected application errors and cancellations count too. Series appear on the first error.
+Streaming RPCs and requests rejected before unary forwarding are excluded. The server request counter already
+includes these calls, so use the forwarding counter separately to investigate errors by stage.
 
 `tmprl_proxy_namespace_override_info` reports `1` for each explicit
 `upstreams[].namespaces.rules.overrides` pair, from startup onward. Prefix and suffix translations do not create series.

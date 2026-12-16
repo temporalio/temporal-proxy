@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -10,7 +11,9 @@ import (
 	"go.temporal.io/api/query/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/dataplane/dataplanetest"
@@ -187,4 +190,37 @@ func requireNoLabel(t *testing.T, f *dataplanetest.Fixture, family, label string
 	}
 
 	t.Fatalf("no metric family named %s was gathered", family)
+}
+
+func TestUnaryForwardingErrors(t *testing.T) {
+	t.Parallel()
+
+	cfg := dataplanetest.Config(dataplanetest.NewUpstream(t))
+	cfg.Metrics.Labels.Metadata = []config.MetricLabel{{Header: "X-Tenant", Name: "tenant"}}
+	f := dataplanetest.Start(t, cfg)
+	ctx := metadata.AppendToOutgoingContext(f.Context(), "x-tenant", "acme")
+	_, err := f.Client().GetSystemInfo(ctx, &workflowservice.GetSystemInfoRequest{}, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	n, err := testutil.GatherAndCount(f.Gatherer(), "test_forwarding_unary_errors_total")
+	require.NoError(t, err)
+	require.Zero(t, n)
+
+	// Half-close without a request. The gateway replays EOF to the forwarder.
+	stream, err := f.Conn().NewStream(ctx, &grpc.StreamDesc{ServerStreams: true, ClientStreams: true},
+		workflowservice.WorkflowService_GetSystemInfo_FullMethodName)
+	require.NoError(t, err)
+	require.NoError(t, stream.CloseSend())
+	err = stream.RecvMsg(&workflowservice.GetSystemInfoResponse{})
+	require.Equal(t, codes.Internal, status.Code(err))
+
+	// The fake upstream inherits the unimplemented poll handler.
+	_, err = f.Client().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: "default"})
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	requireLabel(t, f, "test_forwarding_unary_errors_total", "tenant", "acme")
+	require.NoError(t, testutil.GatherAndCompare(f.Gatherer(), strings.NewReader(`
+# HELP test_forwarding_unary_errors_total Unary forwarding errors by method, operation and gRPC status code.
+# TYPE test_forwarding_unary_errors_total counter
+test_forwarding_unary_errors_total{code="Internal",method="/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo",stage="receive_request",tenant="acme"} 1
+test_forwarding_unary_errors_total{code="Unimplemented",method="/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue",stage="invoke",tenant="acme"} 1
+`), "test_forwarding_unary_errors_total"))
 }
