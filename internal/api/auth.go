@@ -17,6 +17,15 @@ import (
 	"go.temporal.io/proxy/pkg/api/auth/v1"
 )
 
+var inboundFramingHeaders = []string{
+	"content-length",
+	"connection",
+	"keep-alive",
+	"proxy-connection",
+	"transfer-encoding",
+	"upgrade",
+}
+
 // Auth authenticates an inbound stream by delegating the decision to an
 // extension server implementing api.auth.v1.AuthService. Its headers name the
 // metadata carrying the caller's credentials: their values are lifted into the
@@ -53,10 +62,15 @@ func NewAuth(cc grpc.ClientConnInterface, secureHeaders []string) *Auth {
 // The declared credential headers are lifted into the request and withheld from
 // the forwarded metadata. The caller's remaining metadata is forwarded, except
 // the reserved keys gRPC drops (":authority", "user-agent", "content-type",
-// "grpc-*"), so a caller cannot reach the extension server's transport this way.
+// "grpc-*") and [inboundFramingHeaders], so a caller cannot reach the extension
+// server's transport this way.
 func (a *Auth) Authenticate(ctx context.Context, target meta.Target, md metadata.MD) error {
 	req := &auth.AuthRequest{Target: protoTarget(target)}
 	fwd := md.Copy()
+
+	for _, h := range inboundFramingHeaders {
+		fwd.Delete(h)
+	}
 
 	for _, h := range a.headers {
 		if vals := fwd.Get(h); len(vals) > 0 {

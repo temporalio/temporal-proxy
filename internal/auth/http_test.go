@@ -94,53 +94,6 @@ func TestHTTPMiddlewareAdmits(t *testing.T) {
 	})
 }
 
-func TestHTTPMiddlewareWithholdsTransportHeaders(t *testing.T) {
-	t.Parallel()
-
-	a := &httpFakeAuth{}
-	next := &capture{}
-	mw := auth.HTTPMiddleware(a, meta.HTTPGroupCodecServer,
-		func(*http.Request) string { return "" }, logger.NewNoopLogger())
-
-	transport := map[string]string{
-		"Content-Length":    "15",
-		"Connection":        "keep-alive",
-		"Keep-Alive":        "timeout=5",
-		"Proxy-Connection":  "keep-alive",
-		"Transfer-Encoding": "chunked",
-		"Upgrade":           "websocket",
-	}
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/decode", nil)
-	req.Header.Set("Authorization", "Bearer s3cret")
-	req.Header.Set("X-Caller", "ui")
-	for k, v := range transport {
-		req.Header.Set(k, v)
-	}
-
-	rec := httptest.NewRecorder()
-	mw(next).ServeHTTP(rec, req)
-
-	require.Equal(t, http.StatusNoContent, rec.Code)
-
-	for k := range transport {
-		require.Empty(t, a.md.Get(k), "%s describes the inbound connection, not the caller", k)
-	}
-
-	require.Equal(t, []string{"Bearer s3cret"}, a.md.Get("authorization"))
-	require.Equal(t, []string{"ui"}, a.md.Get("x-caller"))
-
-	t.Run("the next handler still sees them", func(t *testing.T) {
-		t.Parallel()
-
-		// Only the authenticator's view is narrowed. The route still needs to
-		// know how its own body is framed.
-		for k, v := range transport {
-			require.Equal(t, v, next.req.Header.Get(k))
-		}
-	})
-}
-
 func TestHTTPMiddlewareAdmitsThroughExternalAuth(t *testing.T) {
 	t.Parallel()
 

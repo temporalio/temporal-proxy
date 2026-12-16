@@ -111,6 +111,39 @@ func TestAuthWithholdsDeclaredCredentialsFromForwardedMetadata(t *testing.T) {
 	require.Equal(t, []string{"worker-1"}, got.Get("x-caller"), "other context must still be forwarded")
 }
 
+func TestAuthWithholdsInboundFramingHeadersFromForwardedMetadata(t *testing.T) {
+	t.Parallel()
+
+	conn := allowingConn()
+	a := api.NewAuth(conn, nil)
+
+	framing := map[string]string{
+		"content-length":    "15",
+		"connection":        "keep-alive",
+		"keep-alive":        "timeout=5",
+		"proxy-connection":  "keep-alive",
+		"transfer-encoding": "chunked",
+		"upgrade":           "websocket",
+	}
+
+	md := metadata.Pairs("x-caller", "worker-1")
+	for k, v := range framing {
+		md.Set(k, v)
+	}
+
+	require.NoError(t, a.Authenticate(t.Context(), meta.Target{}, md))
+
+	got, ok := metadata.FromOutgoingContext(conn.gotCtx)
+	require.True(t, ok)
+
+	for k, v := range framing {
+		require.Empty(t, got.Get(k), "%s describes the inbound message, not the caller", k)
+		require.Equal(t, []string{v}, md.Get(k), "the caller's own metadata must keep %s", k)
+	}
+
+	require.Equal(t, []string{"worker-1"}, got.Get("x-caller"), "other context must still be forwarded")
+}
+
 func TestAuthDoesNotMutateCallerMetadata(t *testing.T) {
 	t.Parallel()
 
