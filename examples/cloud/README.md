@@ -132,5 +132,5 @@ they leave and opens them on the way back, and Cloud only ever stores ciphertext
 encrypted bytes in the Cloud UI).
 
 The block uses a `testing://` key, which holds its key material in the config itself with no cloud KMS. That is fine for
-this toy but never for real data; in production point the key at `awskms://`, `azurekeyvault://`, or `gcpkms://`
-instead.
+this toy but never for real data; in production point the key at `awskms://`, `azurekeyvault+versioned://`, or
+`gcpkms://` instead.

@@ -9,8 +9,9 @@
 // ways. It adds the "extension://" scheme, resolving such a key to an
 // operator-run extension server over a connection supplied by the api package;
 // several keys may name the same server, so each is identified by its whole URI.
-// Every other scheme is a cloud KMS key that crypto opens through
-// gocloud.dev/secrets (awskms, azurekeyvault, gcpkms, or a local testing key).
+// Every other scheme is a cloud KMS key that crypto opens, through
+// gocloud.dev/secrets (awskms, azurekeyvault, gcpkms, or a local testing key)
+// or, for azurekeyvault+versioned, through Azure's own SDK.
 // It also meters what it opens, so each key's wraps and unwraps are recorded
 // against its provider.
 //

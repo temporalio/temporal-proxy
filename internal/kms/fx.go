@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"go.uber.org/fx"
@@ -26,6 +27,18 @@ const (
 
 	defaultNamespace = "default"
 	rotationInterval = 10 * time.Second
+
+	// unversionedAzureWrapWarning and unversionedAzureDecryptWarning are logged for
+	// an unversioned azurekeyvault:// key, which Azure resolves to the latest
+	// version on every call, so DEKs it wrapped break on the next rotation. A
+	// decrypt-only key cannot be pinned to recover them, since pinning changes
+	// the key ID the DEKs carry.
+	unversionedAzureWrapWarning = "Azure Key Vault key has no pinned version; DEKs it wraps stop unwrapping " +
+		"once the key rotates. Use azurekeyvault+versioned:// for new DEKs, and do not rotate this key " +
+		"while payloads it wrapped are retained"
+	unversionedAzureDecryptWarning = "Azure Key Vault decrypt key has no pinned version; it unwraps DEKs only " +
+		"while the version that wrapped them is the latest, so do not rotate this key while those payloads " +
+		"are retained"
 )
 
 // Module provides a *crypto.Vault whenever encryption keys are configured (a
@@ -316,11 +329,31 @@ func createKEKs(
 		return nil, err
 	}
 
+	if unversionedAzureKey(&p.URI) {
+		log.Warn(unversionedAzureWrapWarning, tag.String("uri", p.URI.String()))
+	}
+
 	for _, uri := range p.DecryptURIs {
 		if err = mkKey(&uri); err != nil {
 			return nil, err
 		}
+
+		if unversionedAzureKey(&uri) {
+			log.Warn(unversionedAzureDecryptWarning, tag.String("uri", uri.String()))
+		}
 	}
 
 	return keys, nil
+}
+
+// unversionedAzureKey reports whether u is an azurekeyvault:// URI naming a key
+// without a version, which Azure resolves to whatever version is latest.
+func unversionedAzureKey(u *url.URL) bool {
+	if !strings.EqualFold(u.Scheme, "azurekeyvault") {
+		return false
+	}
+
+	name, ok := strings.CutPrefix(strings.TrimSuffix(u.Path, "/"), "/keys/")
+
+	return ok && name != "" && !strings.Contains(name, "/")
 }

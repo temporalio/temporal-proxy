@@ -346,7 +346,7 @@ accepts `cert` and `key`, so a real extension server would likely add mutual TLS
 alongside the token.
 
 For a real deployment, point the proxy's `encryption` block at one of the built-in schemes instead: `awskms://`,
-`azurekeyvault://`, or `gcpkms://`.
+`azurekeyvault+versioned://`, or `gcpkms://`.
 
 ## Running it again
 
