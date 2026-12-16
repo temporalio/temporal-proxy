@@ -17,7 +17,8 @@ type ForwardingReporter struct {
 	labels metrics.MetadataLabels
 }
 
-// NewForwardingReporter registers a counter with the forwarding subsystem.
+// NewForwardingReporter registers the unary error counter.
+// The caller must scope f to the "forwarding" subsystem.
 func NewForwardingReporter(f *metrics.Factory, labels metrics.MetadataLabels) *ForwardingReporter {
 	return &ForwardingReporter{
 		labels: labels,

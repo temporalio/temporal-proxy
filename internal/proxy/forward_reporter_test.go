@@ -65,3 +65,27 @@ test_forwarding_unary_errors_total{code="%s",method="%s",stage="%s"} 1
 		})
 	}
 }
+
+func TestUnaryErrorsExcludeNonUnaryDispatch(t *testing.T) {
+	t.Parallel()
+
+	reg := prometheus.NewRegistry()
+	factory := metrics.New("test", promauto.With(reg))
+	reporter := proxy.NewForwardingReporter(factory.ForSubsystem("forwarding"), metrics.MetadataLabels{})
+	conn := &testutil.ClientConn{StreamErr: status.Error(codes.Unavailable, "stream unavailable")}
+	fw, err := proxy.NewForwarder(conn, proxy.WithForwardingReporter(reporter))
+	require.NoError(t, err)
+
+	for method, want := range map[string]codes.Code{
+		"/" + services.WorkflowService + "/NoSuchMethod":    codes.Unimplemented,
+		"/" + services.Reflection + "/ServerReflectionInfo": codes.Unavailable,
+	} {
+		stream := testutil.ServerTransportStream{FullMethodName: method}
+		ctx := grpc.NewContextWithServerTransportStream(t.Context(), stream)
+		require.Equal(t, want, status.Code(fw.Handle(nil, testutil.ServerStream{Ctx: ctx})), method)
+	}
+
+	n, err := promtest.GatherAndCount(reg, "test_forwarding_unary_errors_total")
+	require.NoError(t, err)
+	require.Zero(t, n)
+}

@@ -479,9 +479,9 @@ how series are labeled:
 
 Every name below is prefixed with the metric prefix and its subsystem, so `requests_total` in the `server` subsystem is
 exposed as `tmprl_proxy_server_requests_total` by default. Each configured metadata label is added to the series
-emitted while serving a request: the `server`, `router`, `forwarding`, and `compression` series, `vault_ops`, `vault_unbound_opens`,
-and `vault_namespace_mismatches`. The KEK and
-DEK series do not carry them, because they are emitted off the request path where no metadata is in scope to read.
+emitted while serving a request: the `server`, `router`, `forwarding`, and `compression` series, `vault_ops`,
+`vault_unbound_opens`, and `vault_namespace_mismatches`. The KEK and DEK series do not carry them, because they are
+emitted off the request path where no metadata is in scope to read.
 Neither do `vault_ops`, `vault_unbound_opens`, or `vault_namespace_mismatches` when the operation came from the codec
 server: an HTTP request carries no gRPC metadata, so a metadata label reports blank there even though the same series
 populates it for a request that passed through the gateway. A fixed label is added to every series in the table, and to
@@ -532,7 +532,7 @@ The unary forwarder increments `tmprl_proxy_forwarding_unary_errors_total` once 
 label identifies the operation that returned it:
 
 - `receive_request` reads the buffered request, including decoding it. Earlier gateway read errors are excluded.
-- `invoke` covers the entire client call, including connection selection and local processing of the response.
+- `invoke` covers the client call, including connection selection and local processing of requests and responses.
 - `relay_header` sets response headers after the call succeeds.
 - `send_response` sends the response message after the call succeeds.
 
