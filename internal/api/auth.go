@@ -17,6 +17,16 @@ import (
 	"go.temporal.io/proxy/pkg/api/auth/v1"
 )
 
+// inboundFramingHeaders belong to the connection or message the caller's request
+// arrived on rather than to the caller, so they are withheld from the metadata
+// forwarded on the Auth call. Content-Length counts the bytes of the inbound
+// body, so on any other message it is a length that message does not have, which
+// HTTP/2 calls malformed (RFC 9113, section 8.1.1). The rest are the
+// connection-specific headers HTTP/2 forbids outright (section 8.2.2). An
+// extension server whose HTTP/2 stack enforces either rule refuses the call
+// before its handler runs. An HTTP route group carries them on every request,
+// and a gRPC caller can send all but Connection as metadata: grpc-go's server
+// refuses only that one.
 var inboundFramingHeaders = []string{
 	"content-length",
 	"connection",
