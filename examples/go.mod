@@ -1,6 +1,6 @@
 module go.temporal.io/proxy/examples
 
-go 1.26.10
+go 1.27.0
 
 toolchain go1.27.3
 
