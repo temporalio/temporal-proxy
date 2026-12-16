@@ -488,9 +488,9 @@ populates it for a request that passed through the gateway. A fixed label is add
 nothing registered outside the proxy's own collectors, so the runtime's `go_*` and `process_*` series stay as they are.
 
 Labels whose values come from the caller are bounded, since the `server` series are recorded before authentication and
-a series is never freed. The `method` label names only methods of the services the proxy can forward and the health
-service, and reports any other path as `unknown`. Each metadata label reports the first 100 distinct values it sees and
-reports every later one as `other`.
+a series is never freed. On `server` series, `method` names only methods of the services the proxy can forward and the
+health service, and reports any other path as `unknown`. Each metadata label reports the first 100 distinct values it
+sees and reports every later one as `other`.
 
 `payloads_skipped_total` carries the metadata labels too (blank, as with `vault_ops`, for operations from the codec
 server, since an HTTP request carries no gRPC metadata), and `vault_ops_total` reports `result="unknown_key"` for a
