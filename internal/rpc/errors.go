@@ -1,6 +1,8 @@
 package rpc
 
 import (
+	"errors"
+
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -23,6 +25,15 @@ type rejection struct {
 // context in the detail instead.
 func Reject(code codes.Code, clientMsg, detail string) error {
 	return &rejection{st: status.New(code, clientMsg), detail: detail}
+}
+
+// IsRejection reports whether err is, or wraps, a rejection built by [Reject].
+// Every rejection is logged where authentication runs, so a caller that logs
+// failed RPCs uses it to skip what is already on record.
+func IsRejection(err error) bool {
+	var r *rejection
+
+	return errors.As(err, &r)
 }
 
 // StatusError maps a forwarding error to the gRPC status returned to the caller,

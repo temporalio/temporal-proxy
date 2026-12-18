@@ -30,7 +30,7 @@ type RecoveryHandler func(ctx context.Context, method string)
 // bypasses stream interceptors. Forwarded methods are all served as streams. Put
 // it after [Reporter.StreamInterceptor], so a recovered RPC is still recorded
 // with its Internal code; that interceptor does nothing that can panic on its
-// own.
+// own. The panic is logged here, so the status log skips it.
 //
 // Recovery keeps the process serving, not its state sound: a panic can leave a
 // lock held or a cache half-written, and nothing here can tell.

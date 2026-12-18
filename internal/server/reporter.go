@@ -115,7 +115,21 @@ func (r *Reporter) method(fullMethod string) string {
 // calls do not pass through a stream interceptor; its streaming Watch is
 // metered under its own method name, which includes the call the loopback
 // health check makes every interval when [WithLoopbackHealthCheck] is set.
-func (r *Reporter) StreamInterceptor() grpc.StreamServerInterceptor {
+//
+// With [WithStatusLog] it also logs RPCs ending with a non-OK status. Place it
+// before [WithRecoveryHandler], so a recovered panic is recorded with its
+// Internal status.
+func (r *Reporter) StreamInterceptor(opts ...InterceptorOption) grpc.StreamServerInterceptor {
+	var cfg interceptorConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	var sl *statusLog
+	if cfg.log != nil {
+		sl = newStatusLog(&cfg)
+	}
+
 	return func(
 		srv any,
 		ss grpc.ServerStream,
@@ -124,7 +138,15 @@ func (r *Reporter) StreamInterceptor() grpc.StreamServerInterceptor {
 	) error {
 		start := time.Now()
 		err := handler(srv, ss)
-		r.Observe(ss.Context(), info.FullMethod, status.Code(err), time.Since(start))
+		elapsed := time.Since(start)
+		code := status.Code(err)
+
+		r.Observe(ss.Context(), info.FullMethod, code, elapsed)
+
+		if sl != nil && code != codes.OK {
+			sl.record(r.method(info.FullMethod), code, err, elapsed)
+		}
+
 		return err
 	}
 }

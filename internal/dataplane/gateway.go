@@ -54,9 +54,9 @@ func newGateway(p gatewayParams) (*server.Server, error) {
 		// status for is exactly what it will forward.
 		server.WithHealthServices(p.Allowlist.ServiceNames()...),
 		server.WithLoopbackHealthCheck(cfg.Health.CheckInterval(), cfg.Health.CheckTimeout()),
-		server.WithStreamInterceptor(p.ServerReporter.StreamInterceptor()),
-		// Straight after the reporter, so a panic in any interceptor after it or in
-		// the handler is recovered and still recorded as an Internal request.
+		server.WithStreamInterceptor(p.ServerReporter.StreamInterceptor(server.WithStatusLog(p.Logger))),
+		// After the reporter, so a panic in any interceptor after it or in the
+		// handler is recovered and still recorded as an Internal request.
 		server.WithRecoveryHandler(p.Logger, p.ServerReporter.Panic),
 		// Ahead of authentication: it resolves what the request is addressing, and
 		// an authenticator decides on that as well as on the caller's credentials.
