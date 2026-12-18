@@ -55,8 +55,11 @@ func newGateway(p gatewayParams) (*server.Server, error) {
 		server.WithHealthServices(p.Allowlist.ServiceNames()...),
 		server.WithLoopbackHealthCheck(cfg.Health.CheckInterval(), cfg.Health.CheckTimeout()),
 		server.WithStreamInterceptor(p.ServerReporter.StreamInterceptor()),
-		// Straight after the reporter, so a panic in any interceptor after it or in
-		// the handler is recovered and still recorded as an Internal request.
+		// Before recovery, so a recovered panic is logged with its Internal status.
+		server.WithStreamInterceptor(p.ServerReporter.StatusLogInterceptor(p.Logger)),
+		// After the reporter and status log, so a panic in any interceptor after it
+		// or in the handler is recovered and still recorded and logged as an
+		// Internal request.
 		server.WithRecoveryHandler(p.Logger, p.ServerReporter.Panic),
 		// Ahead of authentication: it resolves what the request is addressing, and
 		// an authenticator decides on that as well as on the caller's credentials.
