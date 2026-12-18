@@ -3,6 +3,7 @@ package rpc_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -52,6 +53,32 @@ func TestReject(t *testing.T) {
 			require.Equal(t, tt.code, st.Code())
 			require.Equal(t, tt.clientMsg, st.Message())
 			require.NotContains(t, st.Message(), tt.detail)
+		})
+	}
+}
+
+func TestIsRejection(t *testing.T) {
+	t.Parallel()
+
+	rejection := rpc.Reject(codes.Unauthenticated, "invalid credentials", "static token: value mismatch")
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"rejection", rejection, true},
+		{"wrapped rejection", fmt.Errorf("authenticate: %w", rejection), true},
+		{"upstream status error", status.Error(codes.Unauthenticated, "invalid credentials"), false},
+		{"plain error", errors.New("boom"), false},
+		{"nil", nil, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, tt.want, rpc.IsRejection(tt.err))
 		})
 	}
 }

@@ -15,6 +15,7 @@ import (
 
 	"go.temporal.io/proxy/internal/dataplane/dataplanetest"
 	"go.temporal.io/proxy/internal/transport/meta"
+	"go.temporal.io/proxy/pkg/logger"
 )
 
 const getSystemInfo = "/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo"
@@ -59,6 +60,32 @@ func TestGatewayRecoversPanicInItsInterceptorChain(t *testing.T) {
 # TYPE test_server_panics_total counter
 test_server_panics_total{method="`+getSystemInfo+`"} 1
 `), "test_server_panics_total"))
+
+	require.InDelta(t, 1, requestsTotal(t, f, getSystemInfo, codes.Internal), 0)
+}
+
+// TestGatewayLogsARecoveredPanicOnce checks the status log leaves a recovered
+// panic to the recovery interceptor, which logs it with its stack, while the
+// reporter still records the request as Internal.
+func TestGatewayLogsARecoveredPanicOnce(t *testing.T) {
+	t.Parallel()
+
+	log := logger.NewTestLogger()
+	up := dataplanetest.NewUpstream(t)
+	f := dataplanetest.Start(t, dataplanetest.Config(up),
+		dataplanetest.WithAuth(panickingAuth{}), dataplanetest.WithLogger(log))
+
+	_, err := f.Client().GetSystemInfo(
+		f.Context(), &workflowservice.GetSystemInfoRequest{}, grpc.WaitForReady(true),
+	)
+	require.Equal(t, codes.Internal, status.Code(err))
+
+	require.Equal(t, 1, log.Count(logger.LevelError, "recovered panic serving RPC"))
+	require.Equal(t, getSystemInfo, log.TagsOf(logger.LevelError, "recovered panic serving RPC")["method"])
+
+	for _, level := range []logger.Level{logger.LevelDebug, logger.LevelInfo, logger.LevelWarn, logger.LevelError} {
+		require.Zero(t, log.Count(level, "RPC ended with non-OK status"), "level %v", level)
+	}
 
 	require.InDelta(t, 1, requestsTotal(t, f, getSystemInfo, codes.Internal), 0)
 }

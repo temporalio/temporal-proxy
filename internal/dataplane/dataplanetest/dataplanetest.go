@@ -67,6 +67,14 @@ func WithAuth(a auth.Authenticator) Option {
 	}
 }
 
+// WithLogger replaces the application logger, so a test can read what the
+// gateway logs. The default discards everything.
+func WithLogger(l logger.Logger) Option {
+	return func(o *options) {
+		o.fx = append(o.fx, fx.Decorate(func(logger.Logger) logger.Logger { return l }))
+	}
+}
+
 // Config returns a minimal valid configuration: an ephemeral gateway port and
 // one upstream named [DefaultUpstream] pointed at up, routed to by default.
 func Config(up *Upstream) *config.Config {
