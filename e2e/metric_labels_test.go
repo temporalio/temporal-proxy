@@ -134,6 +134,15 @@ func queryWithPayload() *workflowservice.QueryWorkflowRequest {
 	}
 }
 
+// requireMetricLint checks the named metric family for Prometheus lint problems.
+func requireMetricLint(t *testing.T, f *dataplanetest.Fixture, family string) {
+	t.Helper()
+
+	found, err := testutil.GatherAndLint(f.Gatherer(), family)
+	require.NoError(t, err)
+	require.Empty(t, found, "collector %s failed prometheus linting", family)
+}
+
 // requireLabel asserts that some series in the named metric family carries
 // label=want. It compares against the gathered registry rather than a scrape,
 // which is equivalent: the metrics module hands that same Gatherer to its
@@ -141,9 +150,7 @@ func queryWithPayload() *workflowservice.QueryWorkflowRequest {
 func requireLabel(t *testing.T, f *dataplanetest.Fixture, family, label, want string) {
 	t.Helper()
 
-	found, err := testutil.GatherAndLint(f.Gatherer(), family)
-	require.NoError(t, err)
-	require.Empty(t, found, "collector %s failed prometheus linting", family)
+	requireMetricLint(t, f, family)
 
 	mfs, err := f.Gatherer().Gather()
 	require.NoError(t, err)
@@ -196,6 +203,8 @@ func TestUnaryForwardingErrors(t *testing.T) {
 	t.Parallel()
 
 	cfg := dataplanetest.Config(dataplanetest.NewUpstream(t))
+	cfg.Upstreams = append(cfg.Upstreams, config.Upstream{Name: "backup", Listen: dataplanetest.NewUpstream(t).Listen()})
+	cfg.Routing.Rules = []config.RoutingRule{{Upstream: "backup", Match: config.RoutingMatch{Namespace: "secondary"}}}
 	cfg.Metrics.Labels.Metadata = []config.MetricLabel{{Header: "X-Tenant", Name: "tenant"}}
 	f := dataplanetest.Start(t, cfg)
 	ctx := metadata.AppendToOutgoingContext(f.Context(), "x-tenant", "acme")
@@ -213,14 +222,17 @@ func TestUnaryForwardingErrors(t *testing.T) {
 	err = stream.RecvMsg(&workflowservice.GetSystemInfoResponse{})
 	require.Equal(t, codes.Internal, status.Code(err))
 
-	// The fake upstream inherits the unimplemented poll handler.
-	_, err = f.Client().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: "default"})
-	require.Equal(t, codes.Unimplemented, status.Code(err))
-	requireLabel(t, f, "test_forwarding_unary_errors_total", "tenant", "acme")
+	// Both upstreams return Unimplemented. Only the selected route differs.
+	for _, namespace := range []string{"default", "secondary", "default"} {
+		_, err = f.Client().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{Namespace: namespace}, grpc.WaitForReady(true))
+		require.Equal(t, codes.Unimplemented, status.Code(err))
+	}
+	requireMetricLint(t, f, "test_forwarding_unary_errors_total")
 	require.NoError(t, testutil.GatherAndCompare(f.Gatherer(), strings.NewReader(`
-# HELP test_forwarding_unary_errors_total Unary forwarding errors by method, stage and gRPC status code.
+# HELP test_forwarding_unary_errors_total Unary forwarding errors by upstream, method, stage and gRPC status code.
 # TYPE test_forwarding_unary_errors_total counter
-test_forwarding_unary_errors_total{code="Internal",method="/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo",stage="receive_request",tenant="acme"} 1
-test_forwarding_unary_errors_total{code="Unimplemented",method="/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue",stage="invoke",tenant="acme"} 1
+test_forwarding_unary_errors_total{code="Internal",method="/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo",stage="receive_request",tenant="acme",upstream="workers"} 1
+test_forwarding_unary_errors_total{code="Unimplemented",method="/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue",stage="invoke",tenant="acme",upstream="backup"} 1
+test_forwarding_unary_errors_total{code="Unimplemented",method="/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue",stage="invoke",tenant="acme",upstream="workers"} 2
 `), "test_forwarding_unary_errors_total"))
 }

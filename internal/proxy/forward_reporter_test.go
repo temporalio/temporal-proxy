@@ -31,20 +31,20 @@ func TestUnaryErrorStage(t *testing.T) {
 		stage  string
 		conn   testutil.ClientConn
 		stream testutil.ServerStream
-		code   string
+		code   codes.Code
 	}{
-		{stage: "receive_request", stream: testutil.ServerStream{RecvErr: io.EOF}, code: "Internal"},
-		{stage: "invoke", conn: testutil.ClientConn{InvokeErr: internal}, code: "Internal"},
-		{stage: "relay_header", conn: testutil.ClientConn{Header: metadata.Pairs("x-result", "empty")}, stream: testutil.ServerStream{HeaderErr: internal}, code: "Internal"},
-		{stage: "send_response", stream: testutil.ServerStream{SendErr: context.DeadlineExceeded}, code: "DeadlineExceeded"},
-		{stage: "invoke", conn: testutil.ClientConn{InvokeErr: status.Error(codes.Code(1234), "nonstandard")}, code: "Unknown"},
+		{stage: "receive_request", stream: testutil.ServerStream{RecvErr: io.EOF}, code: codes.Internal},
+		{stage: "invoke", conn: testutil.ClientConn{InvokeErr: internal}, code: codes.Internal},
+		{stage: "relay_header", conn: testutil.ClientConn{Header: metadata.Pairs("x-result", "empty")}, stream: testutil.ServerStream{HeaderErr: internal}, code: codes.Internal},
+		{stage: "send_response", stream: testutil.ServerStream{SendErr: context.DeadlineExceeded}, code: codes.DeadlineExceeded},
+		{stage: "invoke", conn: testutil.ClientConn{InvokeErr: status.Error(codes.Code(1234), "nonstandard")}, code: codes.Code(1234)},
 	} {
-		t.Run(tt.stage+"/"+tt.code, func(t *testing.T) {
+		t.Run(tt.stage+"/"+tt.code.String(), func(t *testing.T) {
 			t.Parallel()
 			reg := prometheus.NewRegistry()
 			factory := metrics.New("test", promauto.With(reg))
 			reporter := proxy.NewForwardingReporter(factory.ForSubsystem("forwarding"), metrics.MetadataLabels{})
-			fw, err := proxy.NewForwarder(&tt.conn, proxy.WithForwardingReporter(reporter))
+			fw, err := proxy.NewForwarder(&tt.conn, proxy.WithForwardingReporter(reporter.ForUpstream("cloud")))
 			require.NoError(t, err)
 			stream := testutil.ServerTransportStream{FullMethodName: method}
 			tt.stream.Ctx = grpc.NewContextWithServerTransportStream(t.Context(), stream)
@@ -54,14 +54,14 @@ func TestUnaryErrorStage(t *testing.T) {
 			if tt.conn.InvokeErr != nil {
 				require.Same(t, tt.conn.InvokeErr, err)
 			} else {
-				require.Equal(t, tt.code, status.Code(err).String())
+				require.Equal(t, tt.code, status.Code(err))
 			}
 
 			require.NoError(t, promtest.GatherAndCompare(reg, strings.NewReader(fmt.Sprintf(`
-# HELP test_forwarding_unary_errors_total Unary forwarding errors by method, stage and gRPC status code.
+# HELP test_forwarding_unary_errors_total Unary forwarding errors by upstream, method, stage and gRPC status code.
 # TYPE test_forwarding_unary_errors_total counter
-test_forwarding_unary_errors_total{code="%s",method="%s",stage="%s"} 1
-`, tt.code, method, tt.stage))))
+test_forwarding_unary_errors_total{code="%s",method="%s",stage="%s",upstream="cloud"} 1
+`, tt.code.String(), method, tt.stage))))
 		})
 	}
 }
@@ -73,7 +73,7 @@ func TestUnaryErrorsExcludeNonUnaryDispatch(t *testing.T) {
 	factory := metrics.New("test", promauto.With(reg))
 	reporter := proxy.NewForwardingReporter(factory.ForSubsystem("forwarding"), metrics.MetadataLabels{})
 	conn := &testutil.ClientConn{StreamErr: status.Error(codes.Unavailable, "stream unavailable")}
-	fw, err := proxy.NewForwarder(conn, proxy.WithForwardingReporter(reporter))
+	fw, err := proxy.NewForwarder(conn, proxy.WithForwardingReporter(reporter.ForUpstream("cloud")))
 	require.NoError(t, err)
 
 	for method, want := range map[string]codes.Code{

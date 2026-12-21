@@ -191,7 +191,7 @@ func newUpstreamForwarder(
 	fw, err := proxy.NewForwarder(
 		conn,
 		proxy.WithProtoTypes(p.Types),
-		proxy.WithForwardingReporter(p.Forwarding),
+		proxy.WithForwardingReporter(p.Forwarding.ForUpstream(up.Name)),
 		proxy.WithDecodeBudget(p.Limiter, int64(up.Connection.ResponseLimit())),
 	)
 	if err != nil {

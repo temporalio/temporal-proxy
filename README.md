@@ -502,7 +502,7 @@ Namespace binding, and `result="mismatch"` for one `strict` refused for being bo
 | `server`       | `requests_total`                   | counter   | `method`, `code`                                  |
 | `server`       | `request_duration_seconds`         | histogram | `method`                                          |
 | `server`       | `panics_total`                     | counter   | `method`                                          |
-| `forwarding`   | `unary_errors_total`               | counter   | `method`, `stage`, `code`                         |
+| `forwarding`   | `unary_errors_total`               | counter   | `upstream`, `method`, `stage`, `code`             |
 | `router`       | `decisions_total`                  | counter   | `upstream`, `outcome`                             |
 | `router`       | `forwarding_errors_total`          | counter   | `upstream`, `reason`                              |
 | `namespace`    | `override_info`                    | gauge     | `upstream`, `local_namespace`, `remote_namespace` |
@@ -528,16 +528,19 @@ Namespace binding, and `result="mismatch"` for one `strict` refused for being bo
 | `tls`          | `reloads_total`                    | counter   | `credential`, `result`                            |
 | `tls`          | `cert_expiry_timestamp_seconds`    | gauge     | `credential`, `file`                              |
 
-Each per-upstream proxy increments `tmprl_proxy_forwarding_unary_errors_total` once per error returned during unary
-forwarding. The counter aggregates across upstreams. The `stage` label identifies the operation that returned the error:
+Each upstream's forwarder increments `tmprl_proxy_forwarding_unary_errors_total` once per error returned during unary
+forwarding. The `upstream` label names the configured upstream selected for the request, even if the request never
+reached it. Each combination of the other labels can produce at most one series per configured upstream.
+The `stage` label identifies the operation that returned the error:
 
 - `receive_request` reads the buffered request, including decoding it. Earlier gateway read errors are excluded.
 - `invoke` covers the client call, including connection selection and local processing of requests and responses.
 - `relay_header` sets response headers after the call succeeds.
 - `send_response` sends the response message after the call succeeds.
 
-The `code` is the gRPC status returned by unary forwarding (nonstandard codes map to `Unknown`). A caller that
-canceled may see a different status. Expected application errors and cancellations count too.
+The `code` label uses the gRPC status name returned by unary forwarding, or `Code(n)` for a nonstandard code.
+Distinct nonstandard codes create separate series. A caller that canceled may see a different status.
+Expected application errors and cancellations count too.
 Series appear on the first error.
 Streaming RPCs and requests rejected before unary forwarding are excluded. The server request counter already
 includes these calls, so use the forwarding counter separately to investigate errors by stage.
