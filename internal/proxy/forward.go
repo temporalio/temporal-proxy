@@ -41,6 +41,7 @@ type (
 		methods sync.Map // fullName -> *methodInfo
 		types   protoutil.Types
 
+		reporter      *ForwardingReporter
 		limiter       *DecodeLimiter
 		responseLimit int64
 	}
@@ -98,6 +99,11 @@ func WithDecodeBudget(l *DecodeLimiter, limit int64) ForwarderOption {
 	}
 }
 
+// WithForwardingReporter enables unary error metrics on a forwarder.
+func WithForwardingReporter(r *ForwardingReporter) ForwarderOption {
+	return func(f *Forwarder) { f.reporter = r }
+}
+
 // Handle forwards one stream to the upstream. Only methods present in the
 // compiled descriptors can be forwarded; anything else is rejected with
 // Unimplemented before any upstream work.
@@ -128,7 +134,9 @@ func (f *Forwarder) unary(ctx context.Context, method string, mi *methodInfo, ss
 	if err := ss.RecvMsg(req); err != nil {
 		// io.EOF here means the caller half-closed without sending a request, which
 		// is a client error rather than a clean end of stream.
-		return rpc.StatusError("proxy: reading the request failed", err)
+		err = rpc.StatusError("proxy: reading the request failed", err)
+		f.reporter.UnaryError(ss.Context(), method, "receive_request", err)
+		return err
 	}
 
 	if f.limiter != nil {
@@ -150,17 +158,23 @@ func (f *Forwarder) unary(ctx context.Context, method string, mi *methodInfo, ss
 	}
 
 	if callErr != nil {
+		f.reporter.UnaryError(ss.Context(), method, "invoke", callErr)
+		// Preserve the upstream status and details even if the caller canceled.
 		return callErr
 	}
 
 	if len(header) > 0 {
 		if err := ss.SetHeader(header); err != nil {
-			return rpc.StatusError("proxy: relaying the response header failed", err)
+			err = rpc.StatusError("proxy: relaying the response header failed", err)
+			f.reporter.UnaryError(ss.Context(), method, "relay_header", err)
+			return err
 		}
 	}
 
 	if err := ss.SendMsg(resp); err != nil {
-		return rpc.StatusError("proxy: sending the response failed", err)
+		err = rpc.StatusError("proxy: sending the response failed", err)
+		f.reporter.UnaryError(ss.Context(), method, "send_response", err)
+		return err
 	}
 
 	return nil

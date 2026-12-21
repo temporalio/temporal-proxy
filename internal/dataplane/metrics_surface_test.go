@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"go.temporal.io/proxy/internal/config"
 	"go.temporal.io/proxy/internal/dataplane"
@@ -24,6 +25,7 @@ import (
 var wantSurface = map[string][]string{
 	"tmprl_proxy_router_decisions_total":                      {"outcome", "upstream"},
 	"tmprl_proxy_router_forwarding_errors_total":              {"reason", "upstream"},
+	"tmprl_proxy_forwarding_unary_errors_total":               {"code", "method", "stage", "upstream"},
 	"tmprl_proxy_server_requests_total":                       {"code", "method"},
 	"tmprl_proxy_server_request_duration_seconds":             {"method"},
 	"tmprl_proxy_server_panics_total":                         {"method"},
@@ -50,6 +52,7 @@ var wantSurface = map[string][]string{
 var wantFixedSurface = map[string][]string{
 	"tmprl_proxy_router_decisions_total":                      {"outcome", "region", "upstream"},
 	"tmprl_proxy_router_forwarding_errors_total":              {"reason", "region", "upstream"},
+	"tmprl_proxy_forwarding_unary_errors_total":               {"code", "method", "region", "stage", "upstream"},
 	"tmprl_proxy_server_requests_total":                       {"code", "method", "region"},
 	"tmprl_proxy_server_request_duration_seconds":             {"method", "region"},
 	"tmprl_proxy_server_panics_total":                         {"method", "region"},
@@ -66,6 +69,7 @@ var wantFixedSurface = map[string][]string{
 var wantMetadataSurface = map[string][]string{
 	"tmprl_proxy_router_decisions_total":                      {"outcome", "tenant", "upstream"},
 	"tmprl_proxy_router_forwarding_errors_total":              {"reason", "tenant", "upstream"},
+	"tmprl_proxy_forwarding_unary_errors_total":               {"code", "method", "stage", "tenant", "upstream"},
 	"tmprl_proxy_server_requests_total":                       {"code", "method", "tenant"},
 	"tmprl_proxy_server_request_duration_seconds":             {"method", "tenant"},
 	"tmprl_proxy_server_panics_total":                         {"method", "tenant"},
@@ -124,6 +128,7 @@ func TestReportersMetricSurfaceWithMetadataLabels(t *testing.T) {
 	}, metadata.Pairs("x-tenant", "acme"))
 
 	require.Equal(t, wantMetadataSurface, surfaceOf(t, reg))
+	require.Equal(t, "acme", labelValueOf(t, reg, "tmprl_proxy_forwarding_unary_errors_total", "tenant"))
 
 	// Both hops, because they read the value from different places: the gateway
 	// reads what it received, and vault_ops reads what the gateway forwarded.
@@ -163,6 +168,7 @@ func driveReporters(t *testing.T, reg *prometheus.Registry, m config.Metrics, md
 
 	ctx := metadata.NewIncomingContext(t.Context(), md)
 
+	reps.Forwarding.ForUpstream("cloud").UnaryError(ctx, "/svc/Method", "receive_request", status.Error(codes.Internal, "read failed"))
 	reps.Router.Decision(ctx, "cloud", router.OutcomeMatch)
 	reps.Router.ForwardingError(ctx, "cloud", "no_handler")
 	reps.Server.Observe(ctx, "/svc/Method", codes.OK, time.Millisecond)

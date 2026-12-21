@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/grpc/status"
 
 	"go.temporal.io/proxy/internal/metrics"
 )
@@ -42,6 +43,14 @@ type (
 		duration *prometheus.HistogramVec
 		bytes    *prometheus.HistogramVec
 		skipped  *prometheus.CounterVec
+	}
+
+	// ForwardingReporter counts errors returned by unary forwarding operations.
+	// Reporters for different upstreams share one counter vector.
+	ForwardingReporter struct {
+		upstream string
+		errors   *prometheus.CounterVec
+		labels   metrics.MetadataLabels
 	}
 
 	// ReporterOption configures a [Reporter] or [CompressionReporter] at
@@ -128,6 +137,18 @@ func NewCompressionReporter(f *metrics.Factory, opts ...ReporterOption) *Compres
 	return r
 }
 
+// NewForwardingReporter registers the unary error counter.
+// Scope f to the "forwarding" subsystem and call ForUpstream for each forwarder.
+func NewForwardingReporter(f *metrics.Factory, labels metrics.MetadataLabels) *ForwardingReporter {
+	return &ForwardingReporter{
+		labels: labels,
+		errors: f.NewCounter(prometheus.CounterOpts{
+			Name: "unary_errors_total",
+			Help: "Unary forwarding errors by upstream, method, stage and gRPC status code.",
+		}, append([]string{"upstream", "method", "stage", "code"}, labels.Names()...)),
+	}
+}
+
 // WithNamespaceLabels sets whether the namespace label carries a value. Off by
 // default, since the set of namespaces is unbounded.
 func WithNamespaceLabels(enabled bool) ReporterOption {
@@ -198,6 +219,27 @@ func (r *CompressionReporter) PayloadBytes(ctx context.Context, stage, algorithm
 func (r *CompressionReporter) PayloadSkipped(ctx context.Context, reason, algorithm, namespace string) {
 	labels := r.labels.AppendValues(ctx, nil)
 	r.skipped.WithLabelValues(append([]string{reason, algorithm, r.nsLabel(namespace)}, labels...)...).Inc()
+}
+
+// ForUpstream returns a reporter scoped to the configured upstream name.
+func (r *ForwardingReporter) ForUpstream(name string) *ForwardingReporter {
+	if r == nil {
+		return nil
+	}
+
+	scoped := *r
+	scoped.upstream = name
+	return &scoped
+}
+
+// UnaryError records one unary forwarding error.
+func (r *ForwardingReporter) UnaryError(ctx context.Context, method, stage string, err error) {
+	if r == nil {
+		return
+	}
+
+	values := r.labels.AppendValues(ctx, []string{r.upstream, method, stage, status.Code(err).String()})
+	r.errors.WithLabelValues(values...).Inc()
 }
 
 // nsLabel returns ns when namespace labels are enabled and blank when they are

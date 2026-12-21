@@ -21,6 +21,7 @@ import (
 type reporters struct {
 	fx.Out
 
+	Forwarding  *proxy.ForwardingReporter
 	Router      *router.Reporter
 	Server      *server.Reporter
 	Encryption  *proxy.Reporter
@@ -84,6 +85,7 @@ func newReporters(f *metrics.Factory, c *config.Config, encryption bool) (r repo
 	// Compression is always reported, since payloads are always restored whether
 	// or not compression is on.
 	out := reporters{
+		Forwarding:  proxy.NewForwardingReporter(f.ForSubsystem("forwarding"), labels),
 		Router:      router.NewReporter(f.ForSubsystem("router"), names, labels),
 		Server:      server.NewReporter(f.ForSubsystem("server"), labels, methods),
 		Compression: proxy.NewCompressionReporter(f.ForSubsystem("compression"), reqLabels...),
