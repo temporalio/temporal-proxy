@@ -2,6 +2,7 @@ package proxy_test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -9,7 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"go.temporal.io/proxy/internal/cloud"
 	"go.temporal.io/proxy/internal/proxy"
@@ -34,15 +37,22 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 		name     string
 		ctx      func(*testing.T) context.Context
 		nilLog   bool
+		local    string
+		wire     string
+		wantCode codes.Code
 		wantTags []tag.Tag
 	}{
 		{
-			name: "cloud-shaped wire name is quiet",
-			ctx:  wireContext("orders", "orders.a1b2c"),
+			name:     "cloud-shaped wire name is forwarded",
+			ctx:      wireContext("orders", "orders.a1b2c"),
+			wantCode: codes.Canceled,
 		},
 		{
-			name: "not cloud-shaped is reported",
-			ctx:  wireContext("orders", "orders."),
+			name:     "not cloud-shaped is rejected",
+			ctx:      wireContext("orders", "orders."),
+			local:    "orders",
+			wire:     "orders.",
+			wantCode: codes.InvalidArgument,
 			wantTags: []tag.Tag{
 				tag.String("upstream", "cloud"),
 				tag.Component("translation"),
@@ -55,8 +65,11 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 		{
 			// A Cloud upstream with no translation rules expects clients to send
 			// fully-qualified names, so a short one is wrong on its own.
-			name: "untranslated short name is reported",
-			ctx:  wireContext("orders", "orders"),
+			name:     "untranslated short name is rejected",
+			ctx:      wireContext("orders", "orders"),
+			local:    "orders",
+			wire:     "orders",
+			wantCode: codes.InvalidArgument,
 			wantTags: []tag.Tag{
 				tag.String("upstream", "cloud"),
 				tag.Component("translation"),
@@ -69,13 +82,17 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 		{
 			// Namespace-less calls such as GetSystemInfo carry no identity, so there
 			// is nothing to check.
-			name: "no identity on the context",
-			ctx:  func(t *testing.T) context.Context { return t.Context() },
+			name:     "no identity on the context",
+			ctx:      func(t *testing.T) context.Context { return t.Context() },
+			wantCode: codes.Canceled,
 		},
 		{
-			name:   "nil logger",
-			ctx:    wireContext("orders", "orders."),
-			nilLog: true,
+			name:     "nil logger still rejects",
+			ctx:      wireContext("orders", "orders."),
+			nilLog:   true,
+			local:    "orders",
+			wire:     "orders.",
+			wantCode: codes.InvalidArgument,
 		},
 	}
 
@@ -90,7 +107,24 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 				passed = log.With(tag.String("upstream", "cloud"))
 			}
 
-			cc := clientWithOptions(t, "passthrough:///127.0.0.1:1", proxy.CloudNamespaceDialOptions(passed))
+			// Installed inside the namespace check, so it runs only when the check
+			// forwards the call.
+			var forwarded atomic.Int32
+			opts := append(proxy.CloudNamespaceDialOptions(passed), grpc.WithChainUnaryInterceptor(
+				func(
+					ctx context.Context,
+					method string,
+					req, reply any,
+					cc *grpc.ClientConn,
+					invoker grpc.UnaryInvoker,
+					opts ...grpc.CallOption,
+				) error {
+					forwarded.Add(1)
+					return invoker(ctx, method, req, reply, cc, opts...)
+				},
+			))
+
+			cc := clientWithOptions(t, "passthrough:///127.0.0.1:1", opts)
 
 			ctx, cancel := context.WithCancel(tt.ctx(t))
 			cancel()
@@ -101,9 +135,19 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 				&workflowservice.StartWorkflowExecutionRequest{},
 				&workflowservice.StartWorkflowExecutionResponse{},
 			)
-			require.Error(t, err, "the canceled call still fails; the check does not swallow it")
+			require.Error(t, err)
+			require.Equal(t, tt.wantCode, status.Code(err))
 
-			if len(tt.wantTags) == 0 {
+			if tt.wantCode != codes.InvalidArgument {
+				require.Equal(t, int32(1), forwarded.Load(), "a valid namespace is still forwarded")
+				require.False(t, log.Contains(invalidNSMsg))
+				return
+			}
+
+			require.Equal(t, int32(0), forwarded.Load(), "an invalid namespace never reaches the upstream")
+			require.Equal(t, invalidNamespaceMessage(tt.local, tt.wire), status.Convert(err).Message())
+
+			if tt.nilLog {
 				require.False(t, log.Contains(invalidNSMsg))
 				return
 			}
@@ -113,38 +157,90 @@ func TestCloudNamespaceDialOptionsUnary(t *testing.T) {
 	}
 }
 
-func TestCloudNamespaceDialOptionsStreamChecksOncePerOpen(t *testing.T) {
+func TestCloudNamespaceDialOptionsStream(t *testing.T) {
 	t.Parallel()
 
-	log := logger.NewTestLogger()
-	debugs := new(atomic.Int64)
-	counting := countingLogger{Logger: log.With(tag.String("upstream", "cloud")), debugs: debugs}
+	t.Run("invalid namespace is rejected before the stream opens", func(t *testing.T) {
+		t.Parallel()
 
-	// A live stream is the only way to send more than once, so this needs a real
-	// server. It only drains, which is enough to keep SendMsg deterministic.
-	cc := clientWithOptions(t, drainingServer(t), proxy.CloudNamespaceDialOptions(counting))
+		log := logger.NewTestLogger()
+		debugs := new(atomic.Int64)
+		counting := countingLogger{Logger: log.With(tag.String("upstream", "cloud")), debugs: debugs}
 
-	cs, err := cc.NewStream(
-		withIdentity(t.Context(), "orders", "orders.", "orders."),
-		&grpc.StreamDesc{ClientStreams: true, ServerStreams: true},
-		"/svc/Stream",
+		var opened atomic.Int32
+		opts := append(proxy.CloudNamespaceDialOptions(counting), grpc.WithChainStreamInterceptor(
+			func(
+				ctx context.Context,
+				desc *grpc.StreamDesc,
+				cc *grpc.ClientConn,
+				method string,
+				streamer grpc.Streamer,
+				opts ...grpc.CallOption,
+			) (grpc.ClientStream, error) {
+				opened.Add(1)
+				return streamer(ctx, desc, cc, method, opts...)
+			},
+		))
+
+		cc := clientWithOptions(t, "passthrough:///127.0.0.1:1", opts)
+
+		cs, err := cc.NewStream(
+			withIdentity(t.Context(), "orders", "orders.", "orders."),
+			&grpc.StreamDesc{ClientStreams: true, ServerStreams: true},
+			"/svc/Stream",
+		)
+		require.Nil(t, cs)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.Equal(t, invalidNamespaceMessage("orders", "orders."), status.Convert(err).Message())
+		require.Equal(t, int32(0), opened.Load(), "an invalid namespace never reaches the upstream")
+		require.Equal(t, int64(1), debugs.Load(), "opening the stream checks once")
+		require.True(t, log.ContainsEntry(
+			logger.LevelDebug, invalidNSMsg,
+			tag.String("upstream", "cloud"),
+			tag.Component("translation"),
+			tag.String("method", "/svc/Stream"),
+			tag.String("localNamespace", "orders"),
+			tag.String("remoteNamespace", "orders."),
+			tag.Error(cloud.ValidateNamespace("orders.")),
+		))
+	})
+
+	t.Run("valid namespace is checked once per open", func(t *testing.T) {
+		t.Parallel()
+
+		log := logger.NewTestLogger()
+		debugs := new(atomic.Int64)
+		counting := countingLogger{Logger: log.With(tag.String("upstream", "cloud")), debugs: debugs}
+
+		// A live stream is the only way to send more than once, so this needs a real
+		// server. It only drains, which is enough to keep SendMsg deterministic.
+		cc := clientWithOptions(t, drainingServer(t), proxy.CloudNamespaceDialOptions(counting))
+
+		cs, err := cc.NewStream(
+			withIdentity(t.Context(), "orders", "orders.a1b2c", "orders.a1b2c"),
+			&grpc.StreamDesc{ClientStreams: true, ServerStreams: true},
+			"/svc/Stream",
+		)
+		require.NoError(t, err)
+
+		for range 3 {
+			require.NoError(t, cs.SendMsg(&workflowservice.StartWorkflowExecutionRequest{Namespace: "orders"}))
+		}
+
+		require.Equal(t, int64(0), debugs.Load(), "a valid namespace is quiet, including across messages")
+		require.False(t, log.Contains(invalidNSMsg))
+	})
+}
+
+// invalidNamespaceMessage is the InvalidArgument text returned for local sent
+// upstream as wire.
+func invalidNamespaceMessage(local, wire string) string {
+	return fmt.Sprintf(
+		"local namespace %q translates to remote namespace %q, which is not a valid Temporal Cloud namespace: %v",
+		local,
+		wire,
+		cloud.ValidateNamespace(wire),
 	)
-	require.NoError(t, err)
-
-	for range 3 {
-		require.NoError(t, cs.SendMsg(&workflowservice.StartWorkflowExecutionRequest{Namespace: "orders"}))
-	}
-
-	require.Equal(t, int64(1), debugs.Load(), "opening the stream checks once; messages do not")
-	require.True(t, log.ContainsEntry(
-		logger.LevelDebug, invalidNSMsg,
-		tag.String("upstream", "cloud"),
-		tag.Component("translation"),
-		tag.String("method", "/svc/Stream"),
-		tag.String("localNamespace", "orders"),
-		tag.String("remoteNamespace", "orders."),
-		tag.Error(cloud.ValidateNamespace("orders.")),
-	))
 }
 
 func (c countingLogger) Debug(msg string, tags ...tag.Tag) {
