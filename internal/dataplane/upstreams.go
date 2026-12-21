@@ -118,7 +118,7 @@ func newUpstreamForwarder(
 	dialOpts := proxy.TranslationDialOptions(p.Translator, binding.Wire)
 
 	// Cloud derives its endpoint and authorizes requests by the translated
-	// namespace, so report one that cannot work there. Remote is identity when no
+	// namespace, so reject one that cannot work there. Remote is identity when no
 	// rules are configured, which still catches a client sending a short name to
 	// an upstream that expects fully-qualified ones.
 	//
